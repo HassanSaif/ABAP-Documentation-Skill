@@ -33,6 +33,8 @@ sheet or sheet column was renamed or removed; two TSV columns and one TSV file a
 - **Pending notes.** `validate.py` reports every "document pending" note that stands beside an object which
   has a document by now, and `--strict` fails on them.
 - The `programs` line no longer counts folded includes as out of scope.
+- `render_indices.py` no longer fails on Windows when the index pages are written to another drive than
+  the docs.
 
 **Skill text**
 
