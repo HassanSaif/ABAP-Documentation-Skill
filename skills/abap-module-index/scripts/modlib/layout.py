@@ -1,8 +1,8 @@
 """
 layout.py -- work out how THIS repository is serialised, without being told.
 
-Four layouts occur in practice, and the package map -- rule R1, the only
-authoritative attribution signal -- comes from a different place in each:
+Four layouts occur in practice, and the package map -- rule R1, the signal most
+HIGH-confidence ticks rest on -- comes from a different place in each:
 
   A  flat export          <root>/src/*.prog.abap                (no folders at all)
                           package: from per-package .zip exports, if any exist
@@ -25,6 +25,8 @@ import json
 import pathlib
 import re
 import zipfile
+
+from . import names as N
 
 STAMP = re.compile(r"_\d{8}(?:_\d{6})?$")
 OBJECT_FILE = re.compile(r"^[^.]+\.([a-z0-9]{3,5})\.")
@@ -91,8 +93,62 @@ def read_folder_logic(repo_dir):
 
 def package_name_of_dir(d):
     """Does this directory name look like an SAP package?"""
-    n = d.name.upper()
-    return n if (n.startswith(("Z", "Y", "$")) or n == "$TMP") else None
+    # '#acme#sales' is how a folder (or file) spells the namespaced '/ACME/SALES'.
+    n = N.from_file_name(d.name).upper()
+    return n if n.startswith(("Z", "Y", "$", "/")) else None
+
+
+def package_of_folders(base_pkg, rel_parts, folder_logic):
+    """Package of one entry, from the folders between src/ and the file.
+
+    abapGit writes sub-packages two ways, and getting it wrong renames real packages:
+
+      FOLDER_LOGIC=FULL     every folder is a full package name; the LAST one is the
+                            package. src/zfoo_sd/zfoo_sd_orders/ -> ZFOO_SD_ORDERS
+      FOLDER_LOGIC=PREFIX   a folder is a suffix on its parent. src/demos/ ->
+                            <parent>_DEMOS
+
+    A folder that already looks like a package name (starts with Z/Y/$ or carries a
+    namespace) is taken as that package under either logic, and deeper folders build
+    on it. Reading 'demos' as a package called DEMOS is how a third-party demo
+    sub-package escapes its own exclusion rule; joining two full names with '_' is how
+    a nested FULL-logic sub-package gets a name that exists nowhere.
+    """
+    if not rel_parts:
+        return base_pkg
+    parts = [N.from_file_name(p).upper() for p in rel_parts]
+    if folder_logic == "FULL":
+        return parts[-1]
+    pkg = base_pkg
+    for part in parts:
+        if part.startswith(("Z", "Y", "$", "/")):
+            pkg = part
+        else:
+            pkg = f"{pkg}_{part}" if pkg else part
+    return pkg
+
+
+def find_namespaces(root, max_depth=6):
+    """Namespaces that object files in the tree carry ('#acme#...' -> '/ACME/')."""
+    out = collections.Counter()
+    root = pathlib.Path(root)
+
+    def walk(d, depth):
+        if depth > max_depth:
+            return
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            return
+        for e in entries:
+            if e.is_dir():
+                if e.name not in SKIP_DIRS and not e.name.startswith("."):
+                    walk(e, depth + 1)
+            elif e.name.startswith("#") and e.name.count("#") >= 2:
+                out["/" + e.name.split("#")[1].upper() + "/"] += 1
+
+    walk(root, 0)
+    return dict(sorted(out.items()))
 
 
 def classify(root, known_types):
@@ -241,7 +297,7 @@ def package_descriptions(repos):
 
     abapGit's devc serialiser keeps only <CTEXT>, the package short text -- and that
     text is usually the most honest statement of intent in the whole estate
-    ('TG Development Package for QM'). It is the best raw material for proposing the
+    ('Development Package for QM'). It is the best raw material for proposing the
     package -> module map.
     """
     out = {}
@@ -253,10 +309,8 @@ def package_descriptions(repos):
             if rel == pathlib.Path("."):
                 pkg = base
             else:
-                folder = "_".join(p.upper() for p in rel.parts)
                 logic = ((r.get("abapgit") or {}).get("folder_logic") or "PREFIX")
-                pkg = folder if (logic == "FULL" or folder.startswith(("Z", "Y", "$"))) \
-                    else f"{base}_{folder}"
+                pkg = package_of_folders(base, rel.parts, logic.upper())
             if not pkg:
                 continue
             text = devc.read_text(encoding="utf-8-sig", errors="replace")

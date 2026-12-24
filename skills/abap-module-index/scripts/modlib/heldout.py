@@ -1,16 +1,16 @@
 """
 heldout.py -- held-out validation of rule R1, defined exactly once.
 
-Rule R1 (home package) is the only authoritative attribution signal in the ladder, so
+Rule R1 (home package) is the signal most HIGH-confidence ticks rest on, so
 it needs independent truth. Any SAP-side export that carries a `package` / `devclass`
 column per object works: an ATC run, a cloud-readiness check, SE80 download, a
 custom-code register. The column is never an input to the attribution, so it is
 genuinely held out.
 
 This lives in one module because two callers quote the result -- the step that BUILDS
-the map and the step that VALIDATES it -- and when they each computed it separately
-they disagreed (691/691 against 688/691), because one resolved an object name to its
-first package and the other to its last.
+the map and the step that VALIDATES it -- and when each computes it separately they
+can disagree, because one resolves an object name to its first package and the other
+to its last.
 
 A handful of object NAMES legitimately belong to two packages under different object
 types (a program in one package, a structure of the same name in another). Picking
@@ -48,6 +48,36 @@ def load_reference(spec):
             if obj and pkg:
                 out[obj].add(pkg)
     return dict(out)
+
+
+def problem(spec):
+    """Why a CONFIGURED held-out source cannot be used; '' when it can or none is set.
+
+    A wrong path or a wrong column name must not be reported exactly like "nothing
+    was configured", or a typo costs the run its only independent check without a
+    word."""
+    if not spec or not spec.get("csv"):
+        return ""
+    import pathlib
+    path = pathlib.Path(spec["csv"])
+    if not path.exists():
+        return f"file not found: {path}"
+    obj_col = spec.get("object_column", "object_name")
+    pkg_col = spec.get("package_column", "package")
+    delim = spec.get("delimiter", "\t" if path.suffix.lower() in (".tsv", ".tab")
+                     else ",")
+    try:
+        with path.open(encoding="utf-8-sig", newline="", errors="replace") as fh:
+            header = next(csv.reader(fh, delimiter=delim), [])
+    except OSError as exc:
+        return f"cannot read {path}: {exc}"
+    missing = [c for c in (obj_col, pkg_col) if c not in header]
+    if missing:
+        return (f"{path.name} has no column {' or '.join(repr(m) for m in missing)} "
+                f"(header: {', '.join(header[:8])})")
+    if not load_reference(spec):
+        return f"{path.name} holds no row with both an object and a package"
+    return ""
 
 
 def _matches(mine, ref_pkgs):

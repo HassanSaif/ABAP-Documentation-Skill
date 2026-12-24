@@ -2,7 +2,7 @@
 name: abap-module-index
 description: Use this skill to build a module index (module modularization map) for an SAP ABAP repository — a workbook with one row per entry-point unit (T-Code, OData service, SICF node, enhancement, CDS view, form, orphan program) and a tick per business module that has a stake in it, every tick carrying its evidence. The module list is open: SD, MM, FI, CO, WM, PP, QM, PM and custom buckets are only a starting point, and any module the source code proves is added. Triggers on requests like "which module owns this custom code", "map the custom estate to modules", "build the module index / module matrix", "split this Z-code between the functional teams", "who owns ZXX_FOO", "what does each package do". Works on any abapGit-serialized repo — flat export, package-per-folder, or a single abapGit repo — with no per-customer code changes. Do NOT use this skill to document individual objects in prose — use `abap-documentation` (repo-wide) or `abap-document-object` (single object) for that.
 metadata:
-  version: "1.8.1"
+  version: "1.9.0"
 ---
 
 # ABAP Module Index
@@ -18,6 +18,12 @@ survives every future rebuild.
 The pipeline is in `scripts/modindex.py` (stdlib only; `openpyxl` for the workbook).
 It carries no customer-specific code. Everything site-specific lives in one
 `module-index.config.json`, and the skill proposes most of it from the repository.
+
+`python <skill>/scripts/modindex.py --version` prints the version this copy stamps into
+every workbook and validation report. **After any
+edit to `scripts/` or to `scripts/defaults/sap-knowledge.json`, run
+`python <skill>/scripts/selftest.py`** — it builds a synthetic estate in a temp folder
+and must print `0 failed`.
 
 ---
 
@@ -46,7 +52,12 @@ authorities are measured, not assumed. Against held-out truth, *writing* a modul
 standard tables is the most reliable signal, naming conventions come next, and *reading*
 those tables or calling the module's change BAPIs trail well behind. So table writes are
 authoritative and can name a module nothing else supports; reads and API calls stay inferred, because every module
-reads and calls every other module all day. Where a naming rule and the tables both have
+reads and calls every other module all day. A write means an Open SQL write to the
+database table — a statement on an internal table or work area that is merely *named*
+after a standard table is not one. The `tables:` evidence is broader on purpose: it
+lists every standard table the code *references* (selects from, joins, or types its
+data with), which is a statement about the unit's data model, not proof of a database
+read — and it is the meaning the ranking above is measured with. Where a naming rule and the tables both have
 an opinion they must mostly agree — that gate is the one check that validates the rules
 rather than the output, and its conflict list is the best triage list the build produces.
 `scripts/measure_signals.py` measures each signal's accuracy and coverage on your own
@@ -57,9 +68,11 @@ these units is mine?* The `Objects` sheet answers the question an owner asks ins
 *is every object in my estate accounted for?* They come apart, and the difference hides
 real holes — objects can sit in Unattached under the line "attributed via its consumer"
 while having no recorded consumer at all. Every scanned object now ends in
-exactly one of three states, and a gate holds the third at zero: **ticked** with
+exactly one of four states, and a gate holds the last at zero: **ticked** with
 evidence, **ruled out** because its only answer is a module the config declares out of
-scope, or **unaccounted**. "There is nothing here" is an answer too — a four-line stub,
+scope, **excluded** by a recorded decision (`exclusions`, third-party, excluded package —
+e.g. activated SAP-standard OData services, judged by content: traps.md §31), or
+**unaccounted**. "There is nothing here" is an answer too — a four-line stub,
 a SmartStyle, an unreferenced data element — and it is recorded as such rather than left
 blank.
 
@@ -86,9 +99,14 @@ Reports the layout (flat export / package-per-folder / abapGit repo), the per-pa
 export zips it can find, and any CSV that could serve as held-out validation. Point
 `--root` at **one estate**, not a monorepo of unrelated repos.
 
+It also lists every namespace the file names carry (`#acme#...` is `/ACME/...`). A
+namespace that is the customer's own must end up in `naming.custom_namespaces` — `init`
+proposes it — or its objects are read as standard SAP code and get no rows.
+
 If it reports a flat export with no zips, say so plainly to the user before going
 further: abapGit strips `<DEVCLASS>` from every object file, so a flat tree contains no
-package information at all, and rule R1 — the only authoritative signal — cannot fire.
+package information at all, and rule R1 — the home-package signal most HIGH-confidence
+ticks rest on — cannot fire.
 The fix is one of: the per-package export zips, an object→package CSV, or accepting
 name-based attribution with lower confidence.
 
@@ -99,8 +117,16 @@ python <skill>/scripts/modindex.py --root <repo> init
 ```
 
 Writes `module-index.config.json` with detected paths, package providers, the packages
-it found (unmapped), and a held-out source if one was discovered. Do not hand-write
-this file from scratch.
+it found, the customer namespaces it found, and a held-out source if one was
+discovered. Do not hand-write this file from scratch.
+
+Every package starts at `null` in `packages.map`, which means **not decided yet**. A
+module list is a decision; so is `[]`, which means *this package carries no module
+meaning* (a generic or default package). Only those two count as mapped. A package left
+at `null` stays on the discovery report and fails the unmapped-package gate.
+
+`python <skill>/scripts/modindex.py check` validates the config and prints the resolved
+settings at any point.
 
 ### 3. Scan and map packages
 
@@ -119,9 +145,14 @@ python <skill>/scripts/modindex.py discover --adopt
 ```
 
 `--adopt` writes only the package→module mappings where one module is unambiguously
-ahead on hard evidence (name token, package short text). Everything else is parked
-under `_packages_needing_a_decision`, a key the build ignores, so nothing takes effect
-by accident.
+ahead on hard evidence (name token, package short text). Everything else stays at
+`null` and is listed with its evidence under `_packages_needing_a_decision`, a key the
+build ignores, so nothing takes effect by accident. A package that already has a
+decision — including `[]` — is never touched.
+
+At this point only the scan has run, so the report's section on *modules the rules
+named* says **Not computed yet**. That section fills in with step 5; **read the
+discovery report again after the first full run.**
 
 Then read `<prefix>-discovery.md` and work through it **with the user**. Four kinds of
 open item, each with exactly three honest outcomes — adopt, rule out with a reason, or
@@ -181,17 +212,32 @@ means do not ship the workbook.** Do not widen a threshold to make a gate pass; 
 rule table and re-run. Every threshold in the config exists so the report can state
 what it was measured against, not so it can be moved.
 
+`python <skill>/scripts/modindex.py validate` re-runs just the gates and exits 1 when
+any gate fails, the same as a full run.
+
 Re-tuning is cheap and safe:
 
 ```
-python <skill>/scripts/modindex.py run --from attribute     # rules changed
-python <skill>/scripts/modindex.py run --from units         # exclusions changed
+python <skill>/scripts/modindex.py run --from attribute     # rules or module list changed
+python <skill>/scripts/modindex.py run --from packages      # package map changed
+python <skill>/scripts/modindex.py run --from graph         # exclusions changed
+python <skill>/scripts/modindex.py run                      # the source tree changed
 ```
 
-The pipeline records which config sections each step depended on and refuses to start
-mid-way on artefacts whose inputs have changed — it names the step to restart from.
-Never reach for `--force` to get past that; it exists for the case where you have
-already reasoned it through.
+The pipeline records which config sections each step depended on, and in which order
+the steps last ran, and refuses to start mid-way on artefacts whose inputs have changed
+— it names the step to restart from; use that one. Never reach for `--force` to get
+past that; it exists for the case where you have already reasoned it through. The
+source tree itself is not fingerprinted: after the repository changes, run the whole
+pipeline.
+
+Re-tuning while a workbook is out for review is safe too: every render keeps its own
+baseline, and a returned workbook is compared with the build it came from (step 7).
+
+Two gates report things outside the index rather than inside it: objects whose **file
+type the knowledge base does not list** (they have no row; they are on the workbook's
+`Not Indexed` sheet — add the type under `knowledge.object_types.known` in the site
+config to index it), and **namespaces nobody classified**.
 
 ### 5b. Work the object-coverage list
 
@@ -208,7 +254,7 @@ one of a small number of things, all of which have a right answer:
 | a DDIC leaf with 0 consumers | genuinely unused custom dictionary — a finding, not a gap. It should be reaching R16 |
 | an object whose only answer is a ruled-out module | check `modules.not_modules`; it should be landing in `ruled-out`, not here |
 | a whole naming family at once | a missing family rule or a blacklisted segment that should not be |
-| a variant of a standard transaction | the standard code is not in `std_name_wrappers` — add it, it is universal SAP knowledge |
+| a variant of a standard transaction | the standard code is not in `std_name_wrappers` — add it under `knowledge.std_name_wrappers` in the site config (see "Where a new fact goes" below) |
 
 Do not close the list by widening a threshold. Every one of these has a rule fix.
 
@@ -224,7 +270,7 @@ The procedure is fixed. Follow it in order:
 | The name is… | Do this |
 |---|---|
 | a **`Z`/`Y` object** | it is in this repository. Find it, read the tables it reads and writes, classify from those. If it is genuinely absent it was never exported — say so as a stated limit |
-| a **standard SAP name** | look it up. **What does it DO** — not which menu SAP files it under. Then add it to `std_name_wrappers` |
+| a **standard SAP name** | look it up. **What does it DO** — not which menu SAP files it under. Then add it to `knowledge.std_name_wrappers` in the site config |
 | a **transaction variant** | it names its T-Code in `<TCODE>` and its program in `<GUI_PROG>`. Resolve those two by the rules above; the **program** is the more informative, because a program name embeds its table (`RIMARA20` → MARA) where four characters cannot |
 | a **generated name** (`GP00…`, `AQZZ…==`) | machine-generated, carries no meaning. `AQ` names decompose into user group + query — resolve to the query, or failing that its group |
 | **still unsettled** | **ask the owner.** One answer usually settles a whole family, and a stated question is worth more than a quiet guess |
@@ -236,7 +282,8 @@ standard, go and look it up; if neither answers, ask.
 Two lists exist so the answer sticks:
 
 - `std_name_wrappers` — the name means a module. An entry may be `[pattern, module]` or
-  `[pattern, [module, module]]`.
+  `[pattern, [module, module]]`; in the list form the first module is the owner and
+  wins `primary_module`.
 - `std_name_ignore` — the name means *nothing*. `SM30` maintains a table and the module
   belongs to the **table**; `SAPLSVAR` is the variant dialog, `SAPLSLVC_FULLSCREEN` the
   ALV grid. Leaving these out of both lists is the trap: they come back on the worklist
@@ -259,6 +306,12 @@ compare. A `WRONG` verdict is a defect in a rule, not a row to override.
 
 Acceptance: ≥90% correct in the HIGH strata, ≥75% MEDIUM, ≥60% LOW.
 
+Type each verdict into the `reviewer_verdict` column of `spotcheck_sample.csv` and
+re-run `run --from render`. The verdicts are kept across runs for as long as the row's
+ticks are unchanged, the outcome is computed against those levels, and the workbook,
+the appendix and the validation report all state it — **including "NOT PERFORMED" when
+nobody filled the column in**. Do not hand over an index that says that.
+
 ### 7. Deliver, and set up the correction loop
 
 Hand over the workbook plus one sentence of instruction: *edit the tick cells and send
@@ -268,8 +321,14 @@ it back.* Then:
 python <skill>/scripts/modindex.py overrides --ingest <returned>.xlsx --reviewer <name>
 ```
 
+The workbook carries the id of the build it was rendered from (its `Build` sheet), and
+ingest compares it with the baseline of *that* build — so rule changes made while the
+workbook was out for review are never mistaken for the reviewer's edits. If that
+baseline is gone, or the workbook has no build id, ingest refuses and says why; do not
+work around it by hand.
+
 Each changed tick becomes a row in `overrides/module-overrides.csv` — the one file the
-build never writes and always applies last. This is what lets you promise corrections
+build never regenerates and always applies last. This is what lets you promise corrections
 survive every future regeneration, which is what makes a consultant willing to review
 thousands of rows.
 
@@ -302,10 +361,16 @@ thousands of rows.
 - **When you cannot settle a name, ask — do not guess.** Custom name: go to the tables.
   Standard name: go and look up what it *does*. Neither answers: put the question to the
   owner. A LOW-confidence tick nobody can defend is worse than a stated question.
-- **Run at least two regression estates before shipping a rule change.**
-  `scripts/regress.py` takes `(root, config)` pairs and asserts the gate counts. Every rule in this skill was
-  added or rejected on measured evidence, and a rule that improves one estate while
-  smearing another is a rule that has not been measured yet.
+- **A change to the skill is not a change to a customer's index.** Editing `scripts/`
+  or `scripts/defaults/sap-knowledge.json` changes every future index for every
+  customer. Do it only as a deliberate skill change: run `scripts/selftest.py` (must
+  print `0 failed`), run `scripts/regress.py` over **at least two regression estates** —
+  it takes `(root, config)` pairs and compares the gate verdicts — bump
+  `metadata.version`, and record with the release which ticks, confidence levels or
+  gates the change can move. Every rule in this skill was added or rejected on measured
+  evidence, and a rule that improves one estate while smearing another is a rule that
+  has not been measured yet. During a customer run, new facts go in that customer's
+  config (below).
 
 ---
 
@@ -318,8 +383,20 @@ thousands of rows.
 | `scripts/measure_signals.py` | you want the accuracy and coverage of each signal measured on THIS estate rather than quoted from another |
 | `references/traps.md` | something extracted wrongly, or a rerun is not byte-identical. Every entry is a defect that shipped once |
 | `references/deliverable.md` | you are handing the workbook to consultants, or running the correction round-trip |
+| `examples/module-index.config.json` | you want to see what a finished config looks like (never copy it; run `init`) |
+| `scripts/selftest.py` | you edited a script or the knowledge file — run it before anything else |
+
+### Where a new fact goes
 
 `scripts/defaults/sap-knowledge.json` holds the universal SAP knowledge (standard
-tables per module, BAdI spots, exit includes, object types, role labels). Extend it when
-you learn something true of *any* SAP system; put anything true of *one customer* in
-their config.
+tables per module, BAdI spots, exit includes, object types, role labels).
+
+- **During a customer run, put every addition in that customer's config**, under its
+  `knowledge` block — it is merged over the shipped file by the same rules, so a
+  standard transaction you looked up (`"knowledge": {"std_name_wrappers": [["^IW3\\d",
+  "PM"]]}`), a framework name to ignore, or an extra object type works exactly as if it
+  were shipped, and the run stays reproducible from the customer's own files.
+- **Changing the shipped file is a skill change**, not part of a run: it follows the
+  non-negotiable above (selftest, regression estates, version, release note). If a fact
+  you added for one customer is true of any SAP system, note it for the next skill
+  update instead of editing the shipped file mid-run.

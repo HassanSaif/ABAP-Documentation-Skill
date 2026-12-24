@@ -3,7 +3,7 @@ residual.py -- close the gap between "every UNIT is attributed" and "every OBJEC
 
 The unit deliverable answers a consultant's question, but it does not answer the
 owner's: *is every object in my estate accounted for?* Those are different questions,
-and the difference was hiding a real hole.
+and the difference can hide a real hole.
 
 A unit is an entry point plus its closure, so an object reaches a module in one of two
 ways -- it is a root, or it is folded into one. Everything else lands in Unattached,
@@ -14,18 +14,18 @@ every domain, table type and authorisation object in the repository, plus classi
 user-exit includes and whole custom HR infotypes. All of them get reported as covered,
 and none of them is.
 
-Two causes, and the reason column concealed both:
+Two causes, and the reason column conceals both:
 
-  no edges existed      A DDIC object holds no ABAP, so the only facts it has are the
+  no edges exist        A DDIC object holds no ABAP, so the only facts it has are the
                         objects it is composed OF -- table -> data element -> domain,
-                        table type -> row type, view -> base tables. The scanner never
-                        read them, so every leaf had in-degree zero. Fixed in scan.py
-                        (the DDIC_* edge family); this module consumes them.
-  the rules never ran   An unattached object was never put through the ladder at all,
-                        however obvious its name. 'MP900010' matches an HR family rule
-                        that was already in the config, 'ZXM06U41' is a purchasing exit
-                        include with an entry in the knowledge base, and neither was
-                        ever tested against them.
+                        table type -> row type, view -> base tables. A scanner that
+                        does not read them leaves every leaf at in-degree zero. scan.py
+                        emits them (the DDIC_* edge family); this module consumes them.
+  the rules never run   An unattached object is not put through the ladder at all,
+                        however obvious its name. 'MP900010' would match an HR family
+                        rule already in the config, 'ZXM06U41' is a purchasing exit
+                        include with an entry in the knowledge base, and without this
+                        pass neither is ever tested against them.
 
 So this step does three things, in this order, because each feeds the next:
 
@@ -229,8 +229,8 @@ def object_rules(cfg, cov, sig, fanin, anchors=()):
     # Only when nothing at all was named. An object whose evidence named a module the
     # config rules OUT is not unknown -- it is out of scope, and saying "stub, no data
     # access" over the top of that loses the decision and invites someone to re-take
-    # it. Four SAP sample forms for QM and PM were reported as empty technical assets
-    # while the ladder had correctly identified them.
+    # it: SAP sample forms for a ruled-out module would be reported as empty technical
+    # assets although the ladder identified them correctly.
     if not att.best and not att.suppressed:
         for mod, ev in _no_business_content(cfg, cov, sig):
             att.add(mod, R.INFERRED, "R16", ev)
@@ -424,12 +424,22 @@ def run(cfg, verbose=True):
                 unatt_reason[row["object_name"]] = row.get("reason", "")
 
     # --- the objects -----------------------------------------------------------------
-    cov = {}
+    # Objects excluded by a recorded decision (excluded package, third party, site
+    # `exclusions`) are held apart: they never donate a tick and never receive one,
+    # and they are written back at the end as ACCOUNTED FOR with their reason.
+    cov, excluded_cov = {}, {}
     for name, sig in signals.items():
         c = Cov(name, sig["object_type"], packages.get(name, ""),
                 (sig.get("text_primary") or "").strip())
         c.otype = _best_type(cfg, name, sig)
         c.note = unatt_reason.get(name, "")
+        why = cfg.exclusion_reason(name) or (
+            "excluded package - out of scope"
+            if packages.get(name, "") in cfg.excluded_packages else None)
+        if why:
+            c.how, c.note = "excluded", why
+            excluded_cov[name] = c
+            continue
         cov[name] = c
 
     # --- seed from the unit attribution ----------------------------------------------
@@ -445,6 +455,19 @@ def run(cfg, verbose=True):
                                      if (row.get(m) or "").strip()]
         unit_primary[row["unit_id"]] = (row.get("primary_module") or "").strip()
 
+    # The authority each unit really reached, per module. An object that is in the
+    # index because it is a unit's root or member can claim no more than that unit:
+    # seeding every root at AUTHORITATIVE would make the Objects sheet say HIGH for a
+    # unit the Module Index sheet calls LOW.
+    unit_auth = {}
+    apath = cfg.work("module_attribution.tsv")
+    if apath.exists():
+        with apath.open(encoding="utf-8", newline="") as fh:
+            for arow in csv.DictReader(fh, delimiter="\t"):
+                unit_auth[(arow["unit_id"], arow["module"])] = arow["authority"]
+    conf_auth = {"HIGH": R.AUTHORITATIVE, "MEDIUM": R.STRONG, "LOW": R.INFERRED}
+    unit_conf = {row["unit_id"]: (row.get("confidence") or "") for row in unit_rows}
+
     def seed(name, uid, how):
         c = cov.get(name)
         if c is None:
@@ -456,8 +479,15 @@ def run(cfg, verbose=True):
         if not c.mods:
             c.how = how
         for mod in mods:
-            c.add(mod, R.AUTHORITATIVE if how == "unit-root" else R.STRONG,
-                  "R0", f"{how}:{uid}")
+            auth = unit_auth.get((uid, mod)) or conf_auth.get(unit_conf.get(uid),
+                                                              R.INFERRED)
+            if auth not in R._RANK:
+                auth = R.INFERRED
+            # A folded member is in the unit, which is weaker than being its entry
+            # point: it takes the unit's authority, capped at STRONG.
+            if how != "unit-root" and R._RANK[auth] > R._RANK[R.STRONG]:
+                auth = R.STRONG
+            c.add(mod, auth, "R0", f"{how}:{uid}")
 
     for row in unit_rows:
         seed(row["root_object"], row["unit_id"], "unit-root")
@@ -504,9 +534,9 @@ def run(cfg, verbose=True):
                 # Definitional first: "this object IS that object" (a table type
                 # is its row type, a maintenance object is about its table, a screen
                 # variant is a variant of its program) beats "something that uses this
-                # object is MM". Six table types and three maintenance objects reach a
-                # module only this way -- they have no consumers at all, because what
-                # they point at is their own definition.
+                # object is MM". Table types and maintenance objects reach a module
+                # only this way -- they have no consumers at all, because what they
+                # point at is their own definition.
                 defn = [cov[t] for t, et in children.get(name, ())
                         if t in cov and et in cfg.definitional_edges]
                 if _inherit(cfg, c, defn, "via-definition", "defined-by"):
@@ -596,9 +626,9 @@ def run(cfg, verbose=True):
         donors = [cov[t] for t, et in children.get(root, ())
                   if t in cov and et in cfg.definitional_edges] \
             or [cov[s] for s, _et in consumers.get(root, ()) if s in cov]
-        # The real short text, not "". Built empty, this Cov could not fire a single
-        # text rule and reported "no short text" on objects whose title was right
-        # there -- one of them read 'Certificate of Origin EU'.
+        # The real short text, not "". Built empty, this Cov cannot fire a single
+        # text rule and reports "no short text" on objects whose title is right
+        # there ('Certificate of Origin EU').
         tmp = Cov(root, row["root_type"], row.get("package", ""),
                   (signals.get(root, {}).get("text_primary") or "").strip())
         tmp.consumers = len(consumers.get(root, ()))
@@ -640,9 +670,9 @@ def run(cfg, verbose=True):
         w.writerows(unit_rows)
 
     # Label the ruled-out rows BEFORE writing, not after. Running this after the write
-    # left the deliverable saying GAP on rows the summary counted as decisions -- the
-    # workbook and the validation report disagreeing about the same three objects, which
-    # is worse than either answer alone.
+    # leaves the deliverable saying GAP on rows the summary counts as decisions -- the
+    # workbook and the validation report disagreeing about the same objects, which is
+    # worse than either answer alone.
     for c in cov.values():
         if not c.mods and c.suppressed:
             c.how = "ruled-out"
@@ -656,22 +686,29 @@ def run(cfg, verbose=True):
     with out.open("w", encoding="utf-8", newline="\n") as fh:
         w = csv.writer(fh, delimiter="\t", lineterminator="\n")
         w.writerow(COLUMNS)
-        for name in sorted(cov):
-            w.writerow(cov[name].row(cfg))
+        allcov = {**cov, **excluded_cov}
+        for name in sorted(allcov):
+            w.writerow(allcov[name].row(cfg))
 
     covered = [c for c in cov.values() if c.mods]
     ruled_out = [c for c in cov.values() if not c.mods and c.suppressed]
     gaps = [c for c in cov.values() if not c.mods and not c.suppressed]
-    by_how = collections.Counter(c.how or "GAP" for c in cov.values())
+    by_how = collections.Counter(c.how or "GAP" for c in allcov.values())
+    n_all = len(cov) + len(excluded_cov)
     stats = {
-        "objects": len(cov),
+        "objects": n_all,
+        "in_scope": len(cov),
+        "excluded": len(excluded_cov),
+        "excluded_by_reason": dict(collections.Counter(
+            c.note for c in excluded_cov.values())),
         "covered": len(covered),
+        # Tick rate is measured over IN-SCOPE objects; excluded ones were never asked.
         "coverage_pct": round(100.0 * len(covered) / max(1, len(cov)), 1),
         "gaps": len(gaps),
         "ruled_out": len(ruled_out),
-        "accounted_for": len(covered) + len(ruled_out),
-        "accounted_pct": round(100.0 * (len(covered) + len(ruled_out))
-                               / max(1, len(cov)), 1),
+        "accounted_for": len(covered) + len(ruled_out) + len(excluded_cov),
+        "accounted_pct": round(100.0 * (len(covered) + len(ruled_out)
+                                        + len(excluded_cov)) / max(1, n_all), 1),
         "seeded_by_units": seeded,
         "filled_by_inheritance": by_inherit_1 + by_inherit_2,
         "filled_by_own_evidence": by_rules,
@@ -684,9 +721,9 @@ def run(cfg, verbose=True):
                                          encoding="utf-8")
 
     if verbose:
-        print(f"objects {len(cov)} | ticked {len(covered)} "
-              f"({stats['coverage_pct']}%) | ruled out {len(ruled_out)} | "
-              f"unaccounted {len(gaps)}")
+        print(f"objects {n_all} (in scope {len(cov)}, excluded {len(excluded_cov)}) | "
+              f"ticked {len(covered)} ({stats['coverage_pct']}% of in-scope) | "
+              f"ruled out {len(ruled_out)} | unaccounted {len(gaps)}")
         print(f"  seeded by units          {seeded}")
         print(f"  filled by inheritance    {by_inherit_1 + by_inherit_2}")
         print(f"  filled by own evidence   {by_rules}")

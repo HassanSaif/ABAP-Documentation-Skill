@@ -46,14 +46,7 @@ def _package_of_entry(base_pkg, rel_parts, folder_logic):
     under either logic; anything else is a suffix. Reading 'demos' as a package called
     DEMOS is how a third-party demo sub-package escapes its own exclusion rule.
     """
-    if not rel_parts:
-        return base_pkg
-    folder = "_".join(p.upper() for p in rel_parts)
-    if folder.startswith(("Z", "Y", "$")):
-        return folder
-    if folder_logic == "FULL" and not base_pkg:
-        return folder
-    return f"{base_pkg}_{folder}" if base_pkg else folder
+    return L.package_of_folders(base_pkg, rel_parts, folder_logic)
 
 
 # --- providers ------------------------------------------------------------------------
@@ -231,7 +224,9 @@ def build(cfg, verbose=True):
     by_name = collections.defaultdict(set)
     for (name, _t), (pkg, _s) in obj_pkg.items():
         by_name[name].add(pkg)
-    held = H.agreement(dict(by_name), _resolve_heldout(cfg))
+    held_spec = _resolve_heldout(cfg)
+    held = H.agreement(dict(by_name), held_spec)
+    held_problem = H.problem(held_spec)
 
     # Packages with no module mapping. This is the single most common reason a fresh
     # estate attributes badly, so it is a first-class output, not a warning buried in a
@@ -254,6 +249,10 @@ def build(cfg, verbose=True):
                                                        key=lambda kv: -kv[1])),
         "package_descriptions": _descriptions(cfg),
         "held_out": held,
+        "held_out_problem": held_problem,
+        "packages_undecided": sorted(p for p in dist if p in cfg.undecided_packages),
+        "packages_empty_unconfirmed": sorted(
+            p for p in dist if p in cfg.unconfirmed_empty_packages),
         "coverage_pct": round(100.0 * len(covered) / len(universe), 2)
         if universe else None,
     }
@@ -270,6 +269,13 @@ def build(cfg, verbose=True):
                 ("  (third-party, excluded)" if pkg in cfg.excluded_packages
                  else "  <-- NO MODULE MAPPING")
             print(f"  {pkg:<28} {n:>6}{flag}")
+        if stats["packages_empty_unconfirmed"]:
+            print(f"\n{len(stats['packages_empty_unconfirmed'])} package(s) are mapped "
+                  "to [] (= decided: no module meaning) and are STILL listed under "
+                  "_packages_needing_a_decision: "
+                  + ", ".join(stats["packages_empty_unconfirmed"][:8])
+                  + ". If [] is the decision, delete them from that list; if nobody "
+                  "decided, set them to null.")
         if unmapped:
             print(f"\n{len(unmapped)} scanned objects have no package "
                   f"(rule R1 cannot fire for them): "
@@ -277,6 +283,9 @@ def build(cfg, verbose=True):
         if held:
             print(f"\nheld-out package agreement: {held['agree']}/{held['total']} = "
                   f"{held['rate']:.2f}%  ({held['unresolved']} unresolvable)")
+        elif held_problem:
+            print(f"\nheld-out validation: CONFIGURED BUT UNUSABLE -- {held_problem}. "
+                  "Rule R1 is unvalidated in this run and the validator will fail on it")
         else:
             print("\nheld-out validation: NOT AVAILABLE (no validation.held_out.csv "
                   "configured) -- rule R1 is unvalidated in this run, and the "

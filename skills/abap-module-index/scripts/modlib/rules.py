@@ -53,7 +53,7 @@ def name_tokens(cfg, object_name, object_type=""):
       ZXX_GRP_SD_006_RVADOR01  ->  segment 3 is the module (GRP is a shared layer)
       ZXX_WM_034_PH_INV       ->  segment 2 is the module
       ZMM_PRICE_UPDATE        ->  the bare-prefix form: the module is glued to the Z
-      ZXX_NG_EXEMPTVAT        ->  NG is a legal entity, blacklisted -> no hit
+      ZXX_ENT1_EXEMPTVAT      ->  ENT1 is a legal entity, blacklisted -> no hit
 
     The blacklist is what makes this rule safe. Two-letter tokens that look like
     modules are very often entity codes, plant codes or architectural layers, and an
@@ -67,8 +67,16 @@ def name_tokens(cfg, object_name, object_type=""):
     # Splitting on '_' alone makes the whole padded string one segment and the rule
     # silently never fires for those object types.
     segs = [s for s in _re.split(r"[_\s]+", clean) if s]
-    if not segs or not segs[0].startswith(tuple(p.upper()
-                                                for p in cfg.custom_prefixes)):
+    prefixes = tuple(p.upper() for p in cfg.custom_prefixes)
+    # A name in the site's own namespace has no Z in front: '/ACME/SD_ORDER'. The
+    # namespace stands where the custom prefix would, so the segment positions mean
+    # the same thing for both spellings.
+    ns = N.namespace_of(object_name)
+    virtual = bool(ns and ns in N.custom_namespaces()
+                   and segs and not segs[0].startswith(prefixes))
+    if virtual:
+        segs = [ns] + segs
+    if not segs or not (virtual or segs[0].startswith(prefixes)):
         return []
     blacklist = cfg.segment_blacklist | cfg.type_segment_blacklist.get(
         (object_type or "").upper(), set())
@@ -91,8 +99,9 @@ def name_tokens(cfg, object_name, object_type=""):
             if bp:
                 return bp
         if seg in cfg.token_map:
-            hits.append((cfg.token_map[seg],
-                         f"name:{'_'.join(segs[:idx + 1])}_*"))
+            shown = (segs[0] + "_".join(segs[1:idx + 1])) if virtual \
+                else "_".join(segs[:idx + 1])
+            hits.append((cfg.token_map[seg], f"name:{shown}_*"))
             break
     return hits or bare_prefix()
 
@@ -107,7 +116,38 @@ def family_hits(cfg, object_name):
 
 
 # --- R9: standard-object name wrapper -------------------------------------------------
-def wrapper_hits(cfg, name):
+_CODE_TOKEN = re.compile(r"[A-Z]{1,4}[-_.]?[A-Z0-9]*")
+_CODE_SHAPED = re.compile(r"[A-Z]{1,4}[-_.]?\d")
+_CODE_TWO_DIGITS = re.compile(r"[A-Z]{1,4}[-_.]?\d\d")
+_CODE_ONE_DIGIT = re.compile(r"[A-Z]{2,3}\d[A-Z]{1,2}|[A-Z]{3}\d")
+
+
+def plausible_code(cfg, cand, start=0):
+    """Is the name fragment a wrapper pattern matched really a standard code?
+
+    Transaction patterns are short -- '^F[-_]?\\d', '^MD\\d', '^IP\\d', '^CO\\d' -- and a
+    custom name is made of segments, so they also match segments that are ordinary
+    technical words: F4 (search help), F1 (help), MD5 (hash), IP4, CO2, CS1, PA1.
+    Unchecked, each of those ticks a module at MEDIUM. What tells a real code from them
+    is its shape:
+
+      two digits after the letters    VA01, ME21N, F110, F-07, MD04, PA30, IW31
+      or the one-digit code shapes    ME2N, MB5B, FBL1N, MSC1N (letters-digit-letters)
+                                      KSB1, KOB1, MIR7 (three letters and a digit)
+
+    A fragment that does not start like a transaction code at all (RFDUZI00, SAPMV45A,
+    0FI_GL_4, 2LIS_02_ITM) is not judged here -- its own pattern is specific enough.
+    """
+    m = _CODE_TOKEN.match(cand[start:])
+    token = m.group(0) if m else ""
+    if token in cfg.std_name_wrapper_stop:
+        return False
+    if not _CODE_SHAPED.match(token):
+        return True
+    return bool(_CODE_TWO_DIGITS.match(token) or _CODE_ONE_DIGIT.fullmatch(token))
+
+
+def wrapper_hits(cfg, name, strict=None):
     """Module from a custom name that WRAPS a standard SAP transaction/program name.
 
     ZVA01_ZXX    -> VA01   -> SD     (screen variant of the sales order)
@@ -125,6 +165,11 @@ def wrapper_hits(cfg, name):
     """
     import re as _re
     from . import names as N
+    # strict: the name is a CUSTOM name (or free text), so a match is a guess about a
+    # fragment and has to pass plausible_code(). A resolved standard name -- an entry
+    # transaction, an enhancement anchor -- is the code itself and is taken as it is.
+    if strict is None:
+        strict = N.is_custom(name, cfg.custom_prefixes)
     n = N.strip_namespace(name)
     for pfx in sorted(cfg.custom_prefixes, key=len, reverse=True):
         if n.startswith(pfx.upper()):
@@ -145,10 +190,21 @@ def wrapper_hits(cfg, name):
     if full.startswith(cfg.std_name_ignore) or n.startswith(cfg.std_name_ignore):
         return []
     candidates = [n] + [s for s in _re.split(r"[_\s-]+", n)[1:] if s]
+    # A namespaced standard name is first tried WITH its namespace: '/IWPGW/' (task
+    # gateway) and '/IWWRK/' (workflow inbox) mean something only together with the rest
+    # of the name, and once stripped the remainder ('BADI_TGW_TASK_DATA') matches
+    # nothing. Patterns that start '^/NS/' can only ever match this candidate.
+    raw = (name or "").strip().upper()
+    if raw.startswith("/"):
+        candidates.insert(0, raw)
     for cand in candidates:
         for rx, mods in cfg.std_name_wrappers:
-            if rx.search(cand):
-                return [(m, f"std-wrapper:{name}->{cand}") for m in mods]
+            found = rx.search(cand)
+            if not found:
+                continue
+            if strict and not plausible_code(cfg, cand, found.start()):
+                continue
+            return [(m, f"std-wrapper:{name}->{cand}") for m in mods]
     return []
 
 
@@ -158,7 +214,7 @@ def std_anchor_hits(cfg, anchor):
 
     R3 resolves an anchor against the BAdI-spot table, which covers the spots worth
     naming and nothing else. A HOOK_IMPL on a standard program is just as
-    authoritative and is not a spot at all: 'ZPOPULATE_ERRO_STATUS' enhances SAPLWPUE,
+    authoritative and is not a spot at all: 'ZXX_POS_ERROR_STATUS' enhances SAPLWPUE,
     the POS interface function group, and that is the only thing about it that carries
     any meaning -- its own name and short text say 'populate error'.
 
@@ -174,7 +230,7 @@ def std_anchor_hits(cfg, anchor):
         return []
     mod, ev = std_object_module(cfg, a)
     if not mod:
-        mod = std_call_module(cfg, a)
+        mod = std_call_module(cfg, a, loose=True)
         ev = f"std-object:{a}"
     if mod:
         return [(mod, f"enhances:{anchor} ({ev})")]
@@ -231,13 +287,49 @@ def write_hits(cfg, tables_written):
 
 
 # --- R7: standard-object fingerprint --------------------------------------------------
-def std_call_module(cfg, name):
+def std_call_module(cfg, name, loose=False):
+    """Module of a standard call target, by prefix.
+
+    The two-letter prefixes ('ME', 'VA', 'FB', 'KE') are TRANSACTION-CODE prefixes, and
+    a call target is one of two shapes:
+
+      transaction / program shaped   no underscore: FBV2, ME21N, MIGO, RM07MLBD. Reached
+                                     by CALL TRANSACTION, LEAVE TO TRANSACTION, SUBMIT.
+                                     Matched by prefix.
+      function-module shaped         has an underscore: MESSAGE_TEXT_BUILD,
+                                     VALUE_REQUEST, KEY_CHECK. Here a bare two-letter
+                                     prefix also matches ordinary words, so it counts
+                                     only when a digit or a separator follows it
+                                     (ME_READ_HISTORY, MB_CREATE_...). Prefixes in
+                                     std_call_prefixes_any_suffix are name roots whatever
+                                     follows (HR); prefixes in std_call_prefixes_code_only
+                                     are never a function-module root (IP_ is "internet
+                                     protocol" in utility names, not maintenance plans).
+
+    loose=True is for names known to be standard SAP objects already -- an enhancement
+    anchor, the function group a clone was copied from -- and matches by prefix alone.
+
+    The name is NOT stripped of a leading slash for the prefix test: '/IWWRK/...' and
+    '/IWPGW/...' are enhancement anchors resolved by std_name_wrappers, and reading them
+    as 'IW...' would make them Plant Maintenance. Only the ignore list is tried both
+    ways, because its entries are written without the slash.
+    """
     n = (name or "").upper()
-    if not n or n.startswith(cfg.std_call_ignore):
+    if not n or n.startswith(cfg.std_call_ignore) \
+            or n.lstrip("/").startswith(cfg.std_call_ignore):
         return None
+    fm_shaped = "_" in n
     for pfx, mod in cfg.std_call_prefixes:
-        if n.startswith(pfx):
-            return mod
+        if not n.startswith(pfx):
+            continue
+        if not loose and fm_shaped and len(pfx) == 2 and pfx.isalpha() \
+                and pfx not in cfg.std_call_prefixes_any_suffix:
+            nxt = n[2:3]
+            if not nxt or not (nxt.isdigit() or nxt in "_-."):
+                continue
+            if not nxt.isdigit() and pfx in cfg.std_call_prefixes_code_only:
+                continue
+        return mod
     return None
 
 
@@ -424,10 +516,10 @@ def idoc_hits(cfg, name, otype, text="", refs=(), text_refs=()):
 
     Message types are read from CODE ONLY, never from a short text, and the reason is
     ORDERS. It is a genuine SAP message type and also an ordinary English word, so
-    scanning descriptions for message types attributed thirty-three programs about
-    production orders, payment orders and sales orders to purchasing -- each with the
-    evidence line 'idoc-message:ORDERS', each of them wrong, and R14 was the only rule
-    supporting the tick. A literal next to MESTYP is an assignment; a word in a
+    scanning descriptions for message types attributes programs about production
+    orders, payment orders and sales orders to purchasing -- each with the evidence
+    line 'idoc-message:ORDERS', each of them wrong, and R14 the only rule supporting
+    the tick. A literal next to MESTYP is an assignment; a word in a
     sentence is a word in a sentence.
 
     Segment names taken from a short text stay allowed: 'E1KNA1M' cannot be anything
@@ -492,7 +584,7 @@ def fugr_include_hits(cfg, name):
                 area = body[:-len(suffix)]
                 mod, ev = std_object_module(cfg, area)
                 if not mod:
-                    mod = std_call_module(cfg, area)
+                    mod = std_call_module(cfg, area, loose=True)
                     ev = f"std-fugr:{area}"
                 if mod:
                     return [(mod, f"fugr-include:{name} -> {area} ({ev})")]
@@ -521,20 +613,26 @@ def text_hits(cfg, text):
 
     Anchored at the start of a word only, NOT at the end, and that asymmetry is
     deliberate: many keyword lists are word STEMS so they match inflected forms -- a
-    Greek or German list will hold 'ΠΑΡΑΓΓΕΛ' to catch 'ΠΑΡΑΓΓΕΛΙΑ' and 'ΠΑΡΑΓΓΕΛΙΩΝ'.
+    German list will hold 'BESTELL' to catch 'BESTELLUNG' and 'BESTELLUNGEN'.
     Requiring a trailing boundary would break every one of them; requiring a leading one
     costs nothing and kills the false positives.
     """
     if not text:
         return []
     t = text.upper()
+    # Titles written as identifiers -- Fiori launchpad catalog and group IDs such as
+    # 'Z_Manage_Bank_Accounts' -- separate words with '_'. A multi-word keyword
+    # ('BANK ACCOUNT') is also tried against that spelling with '_' read as a space.
+    # Keywords that themselves contain '_' ('ZFI_') still match the original text.
+    t_spaced = t.replace("_", " ") if "_" in t else None
     out = []
     for mod, kws in cfg.text_keywords.items():
         for kw in kws:
             k = kw.upper()
             if not k:
                 continue
-            if re.search(r"(?<![^\W_])" + re.escape(k), t):
+            rx = r"(?<![^\W_])" + re.escape(k)
+            if re.search(rx, t) or (t_spaced and " " in k and re.search(rx, t_spaced)):
                 out.append((mod, f"text:{kw.title()}"))
                 break
     return out
@@ -552,7 +650,7 @@ def text_names_standard(cfg, text):
     """
     hits, seen = [], set()
     for tok in text_words(text):
-        for mod, ev in wrapper_hits(cfg, tok):
+        for mod, ev in wrapper_hits(cfg, tok, strict=True):
             if mod not in seen:
                 seen.add(mod)
                 hits.append((mod, f"text-names:{tok}"))
@@ -577,6 +675,7 @@ class Attribution:
         self.proposed = {}      # out-of-vocabulary module -> [authority, evidence]
         self.suppressed = set()
         self.notes = []
+        self.owner = set()      # modules a multi-module wrapper entry lists FIRST
 
     def add(self, module, authority, rule_id, evidence):
         module = (module or "").upper()
@@ -601,7 +700,13 @@ class Attribution:
         if evidence and evidence not in self.evidence:
             self.evidence.append(evidence)
 
-    def add_many(self, hits, authority, rule_id):
+    def add_many(self, hits, authority, rule_id, owner_first=False):
+        """owner_first: the hits come from ONE knowledge entry naming several modules
+        (std_name_wrappers `[pattern, [owner, stakeholder, ...]]`). The first is the
+        owner and wins a tie for primary_module, ahead of the count of rules and of
+        the name order."""
+        if owner_first and len({(m or "").upper() for m, _ev in hits}) > 1:
+            self.owner.add((hits[0][0] or "").upper())
         for mod, ev in hits:
             self.add(mod, authority, rule_id, ev)
 
@@ -616,10 +721,10 @@ class Attribution:
     def trim_core_breadth(self):
         """Enforce the breadth cap by DROPPING ticks, not just flagging the row.
 
-        The design has always said "mark it cross-module rather than ticking half the
-        estate", and the CROSS column existed -- but nothing ever dropped a tick, so a
-        unit could carry the flag AND all six core ticks at once. The validator forbids
-        five, so the two disagreed, and whichever fired last decided what shipped.
+        The design says "mark it cross-module rather than ticking half the estate".
+        A CROSS column that never drops a tick lets a unit carry the flag AND all six
+        core ticks at once, while the validator forbids five -- two parts of the tool
+        disagreeing about the same row.
 
         A five-module tick is not wrong so much as useless: an MIS income report really
         does read FI, MM, SD, CO and PP tables, and telling five teams they all own it
@@ -641,6 +746,7 @@ class Attribution:
         for m in dropped:
             self.best.pop(m, None)
             self.support.pop(m, None)
+            self.owner.discard(m)
         return dropped
 
     @property
@@ -653,14 +759,14 @@ class Attribution:
     def primary_module(self):
         """Highest-authority single module, for pivot tables.
 
-        The tie-break used to end at `-all_modules.index(m)`, which means the FIRST
-        entry in modules.core won every tie -- so whichever module a consultant happened
-        to type first in the config became the owner of every genuinely two-sided unit,
-        and its share of the estate was inflated by an artefact of list order -- the
-        leading module's primary share ended up within a point of its tick share, which
+        A tie-break ending at `-all_modules.index(m)` means the FIRST entry in
+        modules.core wins every tie -- so whichever module a consultant happened to
+        type first in the config becomes the owner of every genuinely two-sided unit,
+        and its share of the estate is inflated by an artefact of list order -- the
+        leading module's primary share ends up within a point of its tick share, which
         is not a thing that can be true of real code.
 
-        Now ties go to the module the most DISTINCT RULES named. Two independent
+        Ties go to the module the most DISTINCT RULES named. Two independent
         signals agreeing is real evidence of ownership where one is not, and it is
         order-independent. Core-vs-bucket still ranks above that, because a bucket is a
         concern rather than an owner, and the last resort is alphabetical -- arbitrary,
@@ -670,4 +776,5 @@ class Attribution:
             return ""
         return max(self.modules,
                    key=lambda m: (_RANK[self.best[m]], m in self.cfg.core,
+                                  m in self.owner,
                                   len(self.support.get(m, ())), m))[:]

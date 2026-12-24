@@ -114,7 +114,7 @@ On claude.ai you upload your abapGit repo as a zip into the chat. The skills the
 ```
 .claude-plugin/          plugin.json + marketplace.json (Option A)
 skills/
-  abap-documentation/    SKILL.md, template, module-vocab, reading-grammars, reviewer prompt, scripts/
+  abap-documentation/    SKILL.md, references/, template, module-vocab, reading-grammars, reviewer prompt, scripts/
   abap-document-object/  SKILL.md
   abap-module-index/     SKILL.md, references/, scripts/, examples/
 tools/
@@ -126,12 +126,16 @@ tools/
 
 1. Edit the files under `skills/`.
 2. If you change the **Drill-down hard rules**, make the same change in **both** `abap-documentation/SKILL.md` and
-   `abap-document-object/SKILL.md`. The check in step 4 fails if the two copies differ.
+   `abap-document-object/SKILL.md`. The check in step 5 fails if the two copies differ.
 3. Bump `metadata.version` in the skill's frontmatter, plus `version` in `.claude-plugin/plugin.json` and
    `marketplace.json`, and add a line to `CHANGELOG.md`.
-4. Run `python tools/package_skills.py --check`. It enforces the claude.ai upload rules (frontmatter keys, a
+4. Run the self-tests. Each builds a small synthetic repository in a temporary folder, needs no network and
+   leaves nothing behind:
+   `python skills/abap-documentation/scripts/selftest.py` and
+   `python skills/abap-module-index/scripts/selftest.py`.
+5. Run `python tools/package_skills.py --check`. It enforces the claude.ai upload rules (frontmatter keys, a
    description of at most 1024 characters with no `<` `>`) and the hard-rules match.
-5. Open a pull request.
+6. Open a pull request.
 
 ## License
 

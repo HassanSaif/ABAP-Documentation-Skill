@@ -26,6 +26,8 @@ import collections
 import csv
 import re
 
+from . import names as N
+
 csv.field_size_limit(10_000_000)
 
 # A function group's generated includes: LZFOOTOP, LZFOOUXX, LZFOOF01, LZFOO01.
@@ -36,6 +38,11 @@ def is_self_ref(src, tgt):
     if src == tgt:
         return True
     s, t = src.upper(), tgt.upper()
+    # A namespaced function group's includes carry the namespace in front of the 'L'
+    # and 'SAPL': '/ACME/FG' -> '/ACME/LFGTOP', '/ACME/SAPLFG'.
+    ns = N.namespace_of(s)
+    if ns and t.startswith(ns):
+        s, t = s[len(ns):], t[len(ns):]
     if t == "SAPL" + s:
         return True
     if t.startswith("L") and t[1:].startswith(s):
@@ -118,7 +125,7 @@ def _add(cfg, edges, stats, src, stype, etype, tgt, ttype, origin, site):
     if not src or not tgt:
         stats["dropped_empty"] += 1
         return
-    if cfg.is_third_party_name(src) or cfg.is_third_party_name(tgt):
+    if cfg.is_excluded_name(src) or cfg.is_excluded_name(tgt):
         stats["dropped_third_party"] += 1
         return
     if is_self_ref(src, tgt):

@@ -27,6 +27,29 @@ import sys
 HEADER = ["unit_id", "root_object", "module", "action", "reviewer", "review_date",
           "reason"]
 ACTIONS = {"ADD", "REMOVE", "CROSS", "ROLE", "EXCLUDE"}
+EXCLUDED_COLS = ["unit_id", "root_object", "root_type", "package", "reviewer",
+                 "review_date", "reason"]
+# What a reviewer may type into a tick cell and mean "ticked".
+TICKS = {"X", "Y", "YES", "TRUE", "1", "\u2713", "\u2714"}
+
+
+def baseline_dir(cfg):
+    d = cfg.work_dir / "baselines"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def excluded_path(cfg):
+    return cfg.work("overrides_excluded.tsv")
+
+
+def load_excluded(cfg):
+    """Units a reviewer's EXCLUDE override took off sheet 1, with who and why."""
+    path = excluded_path(cfg)
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh, delimiter="\t"))
 
 csv.field_size_limit(10_000_000)
 
@@ -143,6 +166,7 @@ def apply(cfg, verbose=True):
                 row["CROSS"] = "X"
             elif o["action"] == "EXCLUDE":
                 row["_drop"] = "1"
+                row["_drop_by"] = (o["reviewer"], o["date"], o["reason"])
             elif o["action"] == "ROLE":
                 row["role"] = o["reason"] or row["role"]
             row["override_applied"] = (
@@ -152,6 +176,18 @@ def apply(cfg, verbose=True):
             row["evidence"] = (row.get("evidence", "") + "; " + stamp).strip("; ")
             applied += 1
 
+    # An excluded unit leaves sheet 1, but it must not leave the reconciliation: it is
+    # written out with its reviewer and reason, so render lists it as excluded by
+    # decision and validate still closes the identity on every scanned object.
+    with excluded_path(cfg).open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(EXCLUDED_COLS)
+        for r in rows:
+            if r.get("_drop"):
+                who, when, why = r.get("_drop_by") or ("", "", "")
+                w.writerow([r.get("unit_id", ""), r["root_object"],
+                            r.get("root_type", ""), r.get("package", ""),
+                            who, when, why])
     rows = [r for r in rows if not r.get("_drop")]
     for row in rows:
         mods = [m for m in cfg.all_modules if row.get(m) == "X"]
@@ -160,7 +196,7 @@ def apply(cfg, verbose=True):
         if row["primary_module"] not in mods:
             row["primary_module"] = mods[0] if mods else ""
 
-    out_cols = [c for c in cols if c != "_drop"]
+    out_cols = [c for c in cols if c not in ("_drop", "_drop_by")]
     if "override_applied" not in out_cols:
         out_cols.insert(out_cols.index("notes"), "override_applied")
     out = cfg.work("module_matrix.final.tsv")
@@ -182,18 +218,52 @@ def apply(cfg, verbose=True):
             "redundant": redundant, "units": len(rows)}
 
 
-def ingest(cfg, xlsx_path, reviewer):
+def workbook_build_id(wb):
+    """The build id a workbook was rendered with, or '' for one that predates them."""
+    if "Build" in wb.sheetnames:
+        for row in wb["Build"].iter_rows(values_only=True):
+            if row and str(row[0] or "").strip() == "build_id" and len(row) > 1:
+                return str(row[1] or "").strip()
+    return ""
+
+
+def ingest(cfg, xlsx_path, reviewer, legacy_baseline=False):
     try:
         import openpyxl
     except ImportError:
         sys.exit("openpyxl required for ingest: pip install openpyxl")
-    baseline_path = cfg.work("module_matrix.baseline.tsv")
-    if not baseline_path.exists():
-        sys.exit(f"no baseline snapshot at {cfg.rel(baseline_path)} -- run `render` "
-                 "first")
+    wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+    # The diff must be against the snapshot THIS workbook was rendered from. Diffing
+    # against "the latest baseline" turns every tick a rule change has moved since
+    # then into a correction signed by the reviewer -- who touched none of them --
+    # and those rows are then applied last, on every future build.
+    build_id = workbook_build_id(wb)
+    if build_id:
+        baseline_path = baseline_dir(cfg) / f"{build_id}.tsv"
+        if not baseline_path.exists():
+            sys.exit(f"REFUSING TO INGEST: this workbook was rendered as build "
+                     f"{build_id}, and no baseline for that build is in "
+                     f"{cfg.rel(baseline_dir(cfg))}. Without it there is no way to "
+                     "tell the reviewer's edits from ticks the rules have changed "
+                     "since. Restore that baseline file, or render a fresh workbook "
+                     "and have the edits made in it.")
+    elif legacy_baseline:
+        baseline_path = cfg.work("module_matrix.baseline.tsv")
+        if not baseline_path.exists():
+            sys.exit(f"no baseline snapshot at {cfg.rel(baseline_path)} -- run "
+                     "`render` first")
+        print("WARNING: workbook has no build id; diffing against the CURRENT "
+              "baseline because --legacy-baseline was given. Every tick the rules "
+              "changed since it was rendered will be recorded as a correction.")
+    else:
+        sys.exit("REFUSING TO INGEST: this workbook carries no build id (no 'Build' "
+                 "sheet), so the baseline it was rendered from cannot be identified. "
+                 "An earlier version rendered it, or the sheet was deleted. "
+                 "Render a fresh workbook and have the edits made in it; or, only if "
+                 "nothing has been rebuilt since it was rendered, repeat the command "
+                 "with --legacy-baseline.")
     base, _cols = _load_matrix(baseline_path)
 
-    wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
     ws = wb["Module Index"] if "Module Index" in wb.sheetnames else wb[wb.sheetnames[0]]
     it = ws.iter_rows(values_only=True)
     hdr = [str(c or "") for c in next(it)]
@@ -221,17 +291,28 @@ def ingest(cfg, xlsx_path, reviewer):
                      "ingest")
 
     today = datetime.date.today().isoformat()
-    new = []
+    new, odd = [], []
     for rrow, brow in zip(returned, base):
         for mod in cfg.all_modules:
+            if mod not in rrow or mod not in brow:
+                continue        # a column added or dropped since that build
             was = brow.get(mod, "") == "X"
-            now = str(rrow.get(mod) or "").strip().upper() == "X"
+            cell = str(rrow.get(mod) or "").strip().upper()
+            now = cell in TICKS
+            if cell and not now:
+                odd.append(f"{brow['root_object']}/{mod}={cell!r}")
             if was == now:
                 continue
             new.append([brow["unit_id"], brow["root_object"], mod,
                         "ADD" if now else "REMOVE", reviewer, today,
                         "ingested from returned workbook"])
 
+    if odd:
+        print(f"WARNING: {len(odd)} tick cells hold something other than X or blank "
+              f"and were read as NOT ticked: {', '.join(odd[:8])}"
+              + (" ..." if len(odd) > 8 else ""))
+    print(f"diffed against baseline {baseline_path.name}"
+          + (f" (build {build_id})" if build_id else ""))
     if not new:
         print("no tick changes found -- nothing to append")
         return {"appended": 0}

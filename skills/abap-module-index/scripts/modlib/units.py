@@ -27,6 +27,7 @@ would be quietly incomplete rather than loudly wrong.
 
 import collections
 import csv
+import re
 
 from . import graph as G
 from . import names as N
@@ -178,6 +179,128 @@ def enumerate_roots(cfg, objects, signals, graph):
     return roots, notes
 
 
+_BTE_FM_RX = re.compile(r"(?:INTERFACE|PROCESS)_\d{8}$")
+
+
+def framework_role(cfg, name, otype, graph, signals, tmg_areas):
+    """The real caller of code nothing in the repository calls, or None.
+
+    'Class / function group (no entry point)' reads as dead code, and most such objects
+    are not: SAP calls them through configuration no export holds.
+    Each verdict below rests on what the object itself declares -- the framework class
+    it inherits, the framework interface it implements, the function modules it holds,
+    the view it maintains -- never on its name alone.
+    """
+    adj = graph.adj.get(name, ())
+    sup = {t for et, t, _ in adj if et == "CLASS_SUPER"}
+    intf = {t for et, t, _ in adj if et == "CLASS_INTF"}
+    fms = {t for et, t, _ in adj if et == "FUGR_FUNCTION"}
+    sig = signals.get((name, otype)) or {}
+    text = (sig.get("text_primary") or "").upper()
+    bare = name.upper().lstrip("ZY")
+    if otype == "CLAS":
+        if "IF_BADI_INTERFACE" in intf or any(i.startswith("IF_EX_") for i in intf) \
+                or bare.startswith("CL_IM_") or (name, "ENHO") in signals \
+                or (name, "SXCI") in signals:
+            return "BAdI implementation class (called by the BAdI framework)"
+        if any(s.startswith("CL_HRPA_INFOTYPE") for s in sup):
+            return "HR infotype class (called by the infotype framework)"
+        if intf & {"IF_WORKFLOW", "BI_OBJECT", "BI_PERSISTENT"}:
+            return "Workflow class (called by workflow tasks)"
+        if "IF_RAP_QUERY_PROVIDER" in intf:
+            return "RAP query provider (custom entity)"
+        if "IF_HTTP_EXTENSION" in intf:
+            return "ICF / HTTP handler class (SICF integration)"
+        if any(s.startswith("/IWBEP/") for s in sup | intf):
+            return "OData provider class (Gateway)"
+        if "IF_OO_ADT_CLASSRUN" in intf:
+            return "Console class (run from ADT)"
+        if any(s.startswith("CX_") for s in sup):
+            return "Exception class"
+    if otype == "FUGR":
+        if name in tmg_areas or any(f.startswith(("TABLEFRAME_", "TABLEPROC_"))
+                                    for f in fms) \
+                or text.startswith(("VIEW MAINTENANCE", "EXTENDED TABLE MAINTENANCE")):
+            return "Table maintenance dialog (generated, run via SM30)"
+        if any(_BTE_FM_RX.search(f) for f in fms):
+            return "BTE implementation (called via FIBF)"
+        if any(et == "WF_AGENT_RULE" for et, _t, _ in adj):
+            return "Workflow agent rule (called by workflow)"
+        if any("SHLP_EXIT" in f for f in fms):
+            return "Search-help exit"
+        if (sig.get("rfc_fms") or "").strip() not in ("", "0"):
+            return "RFC function group (called remotely)"
+        # A shell created for a maintenance dialog that was never generated ('function
+        # group for <table> TMG'): a few generated lines, nothing to call. Size
+        # decides, not the FUGR_FUNCTION edges alone: an FM named like its own function
+        # group (ZXX_HR_GET_VACATION) loses that edge as a self-reference.
+        try:
+            loc = int(sig.get("loc") or 0)
+        except ValueError:
+            loc = 0
+        if not fms and loc <= cfg.tuning.get("stub_max_loc", 20):
+            return "Empty function group (no function modules)"
+        return "Function group " + _no_entry_reason(graph, name)
+    if otype == "CLAS":
+        return "Class " + _no_entry_reason(graph, name)
+    if otype == "PROG":
+        # Programs SAP starts through customizing. The standard program a copy is named
+        # after (RFFOUS_C, RFKORD50, RGGBS000, MPnnnn00) says which configuration does
+        # it -- the same evidence std_name_wrappers uses for transaction variants.
+        subc = (sig.get("subc") or "").upper()
+        if re.match(r"^P\d{4}00$", bare) or "SUBSCREEN FOR INFOTYPE" in text:
+            return "Infotype customer subscreen (called by PA30)"
+        if re.match(r"^MP\d{4}00$", name.upper()) or re.match(r"^MP\d{4}00$", bare):
+            return "Infotype module pool (called by PA30)"
+        if bare.startswith("RGGBS") or bare.startswith("RGGBR"):
+            return "Validation / substitution exit pool (called via GGB0/GGB1)"
+        if bare.startswith("RFFO"):
+            return "Payment medium program (called by F110 via FBZP)"
+        if bare.startswith(("RFKORD", "F140")):
+            return "Correspondence print program (called via OB78)"
+        if re.search(r"(BACKJOB|_BGJ$|_JOB$|_BATCH)", name.upper()):
+            return "Background job program"
+        try:
+            loc = int(sig.get("loc") or 0)
+        except ValueError:
+            loc = 0
+        if re.search(r"(^|_)TEST(_|$)", bare) or loc <= cfg.tuning.get("stub_max_loc", 20):
+            return "Test / stub program (no entry point)"
+        if subc == "1":
+            return "Report (no entry point - run via SE38 or a job, or unused)"
+    return None
+
+
+def _no_entry_reason(graph, name):
+    """The role must not contradict the inbound_refs column printed beside it."""
+    if graph.fanin.get(name, 0) > 0:
+        return "(no entry point - referenced, but not from any entry point)"
+    return "(no entry point - not called anywhere in this export)"
+
+
+def tcode_kind(cfg, name, signals):
+    """What a T-Code with no custom code of its own actually starts."""
+    sig = signals.get((name, "TRAN")) or {}
+    param = (sig.get("param") or "").upper()
+    pgm = (sig.get("pgmna") or "").upper()
+    if "CLASS=" in param.replace(" ", "") and (param.startswith("\\")
+                                               or "OS_APPLICATION" in param):
+        return "T-Code (OO transaction - its class is not in this export)"
+    if "VCLNAME" in param or "SM34" in param:
+        return "T-Code (parameterised: view-cluster maintenance, SM34)"
+    if "VIEWNAME" in param or "SM30" in param or "SM31" in param:
+        return "T-Code (parameterised: table maintenance, SM30)"
+    if pgm.startswith("AQ") and "=" in pgm:
+        return "T-Code (parameterised: SAP Query)"
+    if "VARIANT" in param:
+        return "T-Code (parameterised: variant of a standard transaction)"
+    if param.startswith(("/*", "/N")):
+        return "T-Code (parameterised: standard transaction with defaults)"
+    if pgm and not N.is_custom(pgm, cfg.custom_prefixes):
+        return "T-Code (parameterised: standard report, no variant)"
+    return None
+
+
 def classify_prog_role(cfg, subc, is_tcode_entry, reached):
     """Programs split four ways. <SUBC> is the axis a file-name inventory never sees."""
     if subc == "I":
@@ -209,13 +332,29 @@ def build(cfg, verbose=True):
 
     graph = G.Graph.load(cfg)
 
+    # Function modules: not objects (the object is the function group), but not missing
+    # either. A member that is a known FM is typed FUNC and is never a dangling ref.
+    known_fms = set()
+    fpath = cfg.work("function_modules.tsv")
+    if fpath.exists():
+        with fpath.open(encoding="utf-8", newline="") as fh:
+            known_fms = {row["function_module"]
+                         for row in csv.DictReader(fh, delimiter="\t")}
+
     # Third-party code gets no row and is never folded into a unit. Left in, abap2xlsx
-    # alone puts ~78 UNCLASSIFIED ZCL_EXCEL* classes on sheet 1.
-    excluded = {n for n, p in packages.items() if p in cfg.excluded_packages}
-    excluded |= {n for n in objects if cfg.is_third_party_name(n)}
+    # alone puts dozens of UNCLASSIFIED ZCL_EXCEL* classes on sheet 1.
+    # Site `exclusions` (e.g. activated SAP-standard services) are treated the same way,
+    # and keep their own stated reason on the Unattached and Objects sheets.
+    excl_reason = {n: "excluded package - out of scope"
+                   for n, p in packages.items() if p in cfg.excluded_packages}
+    for n in objects:
+        r = cfg.exclusion_reason(n)
+        if r:
+            excl_reason.setdefault(n, r)
+    excluded = set(excl_reason)
     if verbose:
         print(f"objects {len(objects)} | signals {len(signals)} | "
-              f"edge sources {len(graph.adj)} | third-party excluded {len(excluded)}")
+              f"edge sources {len(graph.adj)} | excluded by decision {len(excluded)}")
 
     primary, notes = enumerate_roots(cfg, objects, signals, graph)
     primary = [(n, t, r) for n, t, r in primary if n not in excluded]
@@ -227,17 +366,33 @@ def build(cfg, verbose=True):
         u = Unit(name, otype, role)
         u.members = walk(name, graph, objects, cfg, claimed=barrier)
         u.entry = entry_of(name, graph, cfg)
+        # A T-Code may be named after the program it starts (TRAN ZFOO, <PGMNA>ZFOO).
+        # Objects are keyed by name, so the two are one node here and the TCODE_PGM
+        # edge is dropped as a self-loop: the program is never a member. The signal
+        # rows still keep the types apart. A same-named FUGR or TABL does not count --
+        # that is a generated maintenance dialog, which really is parameterised.
+        own_prog = (otype == "TRAN" and (name, "PROG") in signals and
+                    ((signals.get((name, "TRAN")) or {}).get("pgmna") or "").upper()
+                    == name.upper())
         # A custom T-Code with no custom member is a parameterised entry into standard
         # SAP -- ZACC -> /NFB01 with a document type defaulted, ZBC01 -> RSUSR200.
         # That is customizing, not custom code, and saying so is far more useful to a
         # consultant than leaving the row looking like missing data.
-        if otype == "TRAN" and not u.members:
-            u.role = "T-Code (parameterised - no custom code)"
+        kind = tcode_kind(cfg, name, signals) if otype == "TRAN" else None
+        if otype == "TRAN" and not u.members and not own_prog:
+            u.role = kind or "T-Code (parameterised - no custom code)"
+        elif kind and "maintenance" in kind:
+            # An SM30/SM34 T-Code whose table (and generated dialog) were folded in as
+            # members is still table maintenance -- ZXX_HR_BONUS_MAINT -> ZXX_HR_BONUS.
+            # Without this it reads as an ordinary T-Code with custom code.
+            u.role = kind
         units.append(u)
         claimed.update(u.member_names)
 
     # --- fallback roots: real code reachable from nothing ------------------------------
     tcode_entries = {u.entry for u in units if u.entry}
+    tmg_areas = {t for lst in graph.adj.values() for et, t, _ in lst
+                 if et == "TMG_AREA"}
     fallback = []
     for name, otype in sorted(objects.items()):
         if otype not in ("PROG", "CLAS", "FUGR", "INTF"):
@@ -250,8 +405,12 @@ def build(cfg, verbose=True):
             if role is None:
                 notes[name] = why
                 continue
+            if name not in tcode_entries:
+                role = framework_role(cfg, name, otype, graph, signals,
+                                      tmg_areas) or role
         else:
-            role = cfg.role_by_type.get(otype, otype)
+            role = (framework_role(cfg, name, otype, graph, signals, tmg_areas)
+                    or cfg.role_by_type.get(otype, otype))
         fallback.append((name, otype, role))
 
     fallback_names = {n for n, _t, _r in fallback}
@@ -283,6 +442,10 @@ def build(cfg, verbose=True):
         units.append(u)
         claimed.update(u.member_names)
 
+    for u in units:
+        for m in u.members:
+            if m["type"] == "?" and m["name"] in known_fms:
+                m["type"] = "FUNC"
     units.sort(key=lambda u: (role_rank(cfg, u.role), u.role, u.root))
     for i, u in enumerate(units, start=1):
         u.unit_id = f"U{i:04d}"
@@ -294,7 +457,7 @@ def build(cfg, verbose=True):
         if name in root_names or name in claimed:
             continue
         demote_reasons = cfg.k.get("object_types", {}).get("demote_reasons", {})
-        reason = ("third-party - out of scope" if name in excluded
+        reason = (excl_reason[name] if name in excluded
                   else notes.get(name)
                   or demote_reasons.get(otype)
                   or ("DDIC / config (attributed via its consumer)"
@@ -332,7 +495,7 @@ def build(cfg, verbose=True):
     # members, and must not inflate the reconciliation. Supplying the missing package
     # is what shrinks this list.
     member_objs = claimed & set(objects)
-    dangling = sorted(claimed - set(objects))
+    dangling = sorted(claimed - set(objects) - known_fms)
     with cfg.work("dangling_refs.tsv").open("w", encoding="utf-8",
                                             newline="\n") as fh:
         fh.write("referenced_object\n")
