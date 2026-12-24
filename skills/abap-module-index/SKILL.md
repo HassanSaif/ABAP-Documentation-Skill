@@ -2,7 +2,7 @@
 name: abap-module-index
 description: Use this skill to build a module index (module modularization map) for an SAP ABAP repository — a workbook with one row per entry-point unit (T-Code, OData service, SICF node, enhancement, CDS view, form, orphan program) and a tick per business module that has a stake in it, every tick carrying its evidence. The module list is open: SD, MM, FI, CO, WM, PP, QM, PM and custom buckets are only a starting point, and any module the source code proves is added. Triggers on requests like "which module owns this custom code", "map the custom estate to modules", "build the module index / module matrix", "split this Z-code between the functional teams", "who owns ZXX_FOO", "what does each package do". Works on any abapGit-serialized repo — flat export, package-per-folder, or a single abapGit repo — with no per-customer code changes. Do NOT use this skill to document individual objects in prose — use `abap-documentation` (repo-wide) or `abap-document-object` (single object) for that.
 metadata:
-  version: "1.9.0"
+  version: "1.9.1"
 ---
 
 # ABAP Module Index
@@ -118,7 +118,9 @@ python <skill>/scripts/modindex.py --root <repo> init
 
 Writes `module-index.config.json` with detected paths, package providers, the packages
 it found, the customer namespaces it found, and a held-out source if one was
-discovered. Do not hand-write this file from scratch.
+discovered. Do not hand-write this file from scratch. To keep the config somewhere
+else, put `--config <path>` before `init` — and before every later command, which
+reads it from there.
 
 Every package starts at `null` in `packages.map`, which means **not decided yet**. A
 module list is a decision; so is `[]`, which means *this package carries no module

@@ -71,8 +71,8 @@ def _rel(path: Path, base: Path) -> str:
         return str(path).replace("\\", "/")
 
 
-def coverage_report(index_dir: Path, docs_dir: Path, ns, cfg) -> tuple[int, int]:
-    """Prints the coverage report. Returns (n_gaps, n_orphans)."""
+def coverage_report(index_dir: Path, docs_dir: Path, ns, cfg) -> tuple[int, int, dict]:
+    """Prints the coverage report. Returns (n_gaps, n_orphans, coverage)."""
     print("=" * 78)
     print("COVERAGE REPORT")
     print("=" * 78)
@@ -99,6 +99,30 @@ def coverage_report(index_dir: Path, docs_dir: Path, ns, cfg) -> tuple[int, int]
         if area == "programs" and a["includes"]:
             print(f"  includes: {a['includes']} (folded into their parent program -- "
                   "informational, not gaps)")
+            loose = a["loose_includes"]
+            if loose is None:
+                print("  loose includes: not measured -- this inventory has no `included_by` "
+                      "column; re-run extract.py")
+            elif loose["total"]:
+                k = loose["by_kind"]
+                print(f"  loose includes: {loose['total']} (nothing in this export includes them, so "
+                      f"no parent document covers them) -- {k['doc']} own doc, {k['covers']} via "
+                      f"Covers, {k['mention']} named in a document, "
+                      f"{len(loose['unaccounted'])} named nowhere")
+                if loose["unaccounted"]:
+                    un = loose["unaccounted"]
+                    print(f"  loose includes named in no document ({min(len(un), MAX_LIST)} of {len(un)}) "
+                          "-- say what each does, or that it is unused:")
+                    for g in un[:MAX_LIST]:
+                        print(f"    - {g}")
+                    if len(un) > MAX_LIST:
+                        print(f"    ... and {len(un) - MAX_LIST} more")
+                    total_gaps += len(un)
+        if a["named_out"]:
+            shown = ", ".join(a["named_out"][:8]) + (" ..." if len(a["named_out"]) > 8 else "")
+            print(f"  out of scope by name ({len(a['named_out'])}): {shown}\n"
+                  "    If these are customer objects, add their prefix to \"namespaces\" in "
+                  "docs/_abapdoc.json (or --namespace).")
         if a["gaps"]:
             print(f"  gaps ({min(len(a['gaps']), MAX_LIST)} of {len(a['gaps'])}):")
             for g in a["gaps"][:MAX_LIST]:
@@ -123,7 +147,77 @@ def coverage_report(index_dir: Path, docs_dir: Path, ns, cfg) -> tuple[int, int]
             shown = ", ".join(a["misfiled"][:8]) + (" ..." if len(a["misfiled"]) > 8 else "")
             print(f"  note: {len(a['misfiled'])} doc(s) here are named after an object of "
                   f"another family (accepted): {shown}")
-    return total_gaps, total_orphans
+    return total_gaps, total_orphans, cov
+
+
+# "document pending" beside an object's name: a promise that a document will
+# follow. Once that document exists, the note is wrong and must go.
+_PENDING_RE = re.compile(
+    r"(?:DOCUMENT(?:ATION)?|DOC|DRILL[- ]?DOWN)S?\s+(?:IS\s+|STILL\s+)?PENDING"
+    r"|PENDING\s+(?:DOCUMENT(?:ATION)?|DOC|DRILL[- ]?DOWN)")
+_TICKED_RE = re.compile(r"`([^`\n]+)`")
+# the fixed form: the note stands directly behind the name -- `ZXX_A` (document pending)
+_ADJACENT_RE = re.compile(r"`([^`\n]+)`[\s(\[*_:,;\u2014\u2013-]*$")
+
+
+def _pending_subject(line: str, start: int, end: int, known) -> tuple[str, bool]:
+    """(object the note is about, exact?) for a pending note at line[start:end].
+
+    Exact when the note stands directly behind a backticked name. Otherwise a
+    guess: in a table row the first object named in the row, else the nearest
+    object named before the note, else the first one after it.
+    """
+    m = _ADJACENT_RE.search(line[:start])
+    if m:
+        name = m.group(1).strip()
+        return (name if name in known else ""), True
+    names = [(t.start(), t.group(1).strip()) for t in _TICKED_RE.finditer(line)]
+    names = [(pos, n) for pos, n in names if n in known]
+    if not names:
+        return "", False
+    if line.lstrip().startswith("|"):
+        return names[0][1], False
+    before = [n for pos, n in names if pos < start]
+    return (before[-1] if before else names[0][1]), False
+
+
+def pending_check(repo_root: Path, cov: dict) -> int:
+    """Pending notes whose object has a document by now.
+
+    Returns the number of stale notes in the fixed form. Notes in free wording
+    are matched by a guess, so they are listed but never fail `--strict`.
+    """
+    print("\n" + "=" * 78)
+    print("PENDING NOTES")
+    print("=" * 78)
+    known = cov["known"]
+    documented = {name for (_area, name) in cov["how"]} | set(cov["by_stem"])
+    stale, probable, n_notes, n_unresolved = [], [], 0, 0
+    for area in sorted(cov["docs"]):
+        for stem, info in sorted(cov["docs"][area].items()):
+            for no, line in enumerate(info["text"].splitlines(), 1):   # upper-cased text
+                for m in _PENDING_RE.finditer(line):
+                    n_notes += 1
+                    name, exact = _pending_subject(line, m.start(), m.end(), known)
+                    if not name:
+                        n_unresolved += 1
+                    elif name != stem and name in documented:
+                        (stale if exact else probable).append((_rel(info["path"], repo_root), no, name))
+    print(f"  {n_notes} pending note(s) in the object documents; {n_unresolved} name no inventory "
+          "object.")
+    for label, rows in ((f"STALE ({len(stale)}) -- the object has a document now; link to it and "
+                         "remove the note:", stale),
+                        (f"PROBABLY STALE ({len(probable)}) -- free wording, matched by position; "
+                         "check each, and write `NAME` (document pending) from now on:", probable)):
+        if rows:
+            print("  " + label)
+            for src, no, name in rows[:40]:
+                print(f"    {src}:{no}  {name}")
+            if len(rows) > 40:
+                print(f"    ... and {len(rows) - 40} more")
+    if not stale and not probable:
+        print("  No pending note points at an object that is documented.")
+    return len(stale)
 
 
 # [text](target) -- target may be <in angle brackets> and may carry a "title"
@@ -236,7 +330,8 @@ def main() -> int:
     ap.add_argument("--skip-compliance", action="store_true",
                     help="Skip the 11-section template compliance check.")
     ap.add_argument("--namespace", action="append", default=[], metavar="PREFIX",
-                    help="Extra customer namespace, e.g. /ABC/ (repeatable). Z and Y are always in.")
+                    help="Extra customer namespace or name prefix, e.g. /ABC/ or XZ (repeatable). "
+                         "Z and Y are always in.")
     ap.add_argument("--sicf-handler-namespace", action="append", default=[], metavar="NS",
                     help="Extra namespace whose SICF handler classes are in scope, e.g. XYZ for /XYZ/. Repeatable.")
     args = ap.parse_args()
@@ -261,18 +356,19 @@ def main() -> int:
     ns = common.namespaces(cfg, args.namespace)
     cfg["sicf_handler_namespaces"] = list(cfg["sicf_handler_namespaces"]) + args.sicf_handler_namespace
 
-    gaps, orphans = coverage_report(index_dir, docs_dir, ns, cfg)
+    gaps, orphans, cov = coverage_report(index_dir, docs_dir, ns, cfg)
     broken = link_check(repo_root, docs_dir)
+    stale = pending_check(repo_root, cov)
     failing = 0
     if not args.skip_compliance:
         failing, _ = compliance_check(docs_dir, cfg)
 
     print("\n" + "=" * 78)
     print(f"SUMMARY: {gaps} gaps  |  {orphans} orphan docs  |  {broken} broken links  |  "
-          f"{failing} non-compliant docs")
+          f"{failing} non-compliant docs  |  {stale} stale pending notes")
     print("=" * 78)
 
-    if args.strict and (gaps or orphans or broken or failing):
+    if args.strict and (gaps or orphans or broken or failing or stale):
         return 1
     return 0
 

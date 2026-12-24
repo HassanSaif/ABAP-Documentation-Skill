@@ -23,11 +23,18 @@ What each one is for:
 
 - `extract.py` — Phase-1 inventory harness. Walks the repository, emits one TSV per object family into
   `docs/_index/raw/`, prints a hidden-alias report (objects whose on-disk name differs from their logical name).
+  It also writes `census.tsv` — every object type present in the export, with the number of objects and
+  files and its status (`indexed`, `satellite`, `index-only`, `UNCLASSIFIED`) — and names the unclassified
+  types in its output. `incl.tsv` carries `included_by`: the objects of the export whose source has an
+  `INCLUDE` statement for the include (chained statements and statements inside function groups, classes
+  and enhancements are read). `clas.tsv` carries `generated` (`model` for a class the system generated for
+  a published CDS view).
 - `render_indices.py` — renders the TSVs into navigable `docs/_index/*.md` tables (on-disk name and friendly
   name both visible; `Doc` column on host-family pages). It writes only its own pages: the hand-kept
   `docs/_index/sap_standard.md` (the shared table of SAP-standard lookups, hard rule 2) is never touched.
 - `check_template_compliance.py` — the Phase-3.5 gate: 11-section structure and content checks per doc.
-- `validate.py` — Phase-4 validator: coverage gaps, orphan docs, broken markdown links, template compliance.
+- `validate.py` — Phase-4 validator: coverage gaps, orphan docs, broken markdown links, stale pending
+  notes, template compliance.
   `--strict` for a closing gate or CI. When docs fail the template check it prints the path of
   `reviewer_agent_prompt.md` inside the installed skill.
 - `render_docx.py` — Phase-5 (optional) DOCX renderer. Mirrors `docs/**/*.md` to `docs_docx/**/*.docx` via
@@ -93,8 +100,8 @@ either spelling works in any shell. The config file is not affected.
 | `docs/<area>/` | Inventory families | In scope |
 |---|---|---|
 | `tcodes/` | `tran` | custom namespace |
-| `programs/` | `prog` (`SUBC` 1, M, S) | custom namespace. **Includes (`SUBC = I`) are folded into their parent: counted, never a gap, never an orphan** |
-| `classes/` | `clas` | custom namespace, not a generated `*_DPC` / `*_MPC` base class |
+| `programs/` | `prog` (`SUBC` 1, M, S) | custom namespace, or a customer program range that does not begin with Z or Y: `SAPMZ*` `SAPMY*` `SAPDZ*` `SAPDY*` `SAPFZ*` `SAPFY*` `SAPUZ*` `SAPUY*` `SAPLZ*` `SAPLY*` `MP9*`. **Includes (`SUBC = I`) are folded into their parent: counted, never a gap, never an orphan** — unless loose, see below |
+| `classes/` | `clas` | custom namespace, not a generated `*_DPC` / `*_MPC` base class, not a generated CDS model class (`generated` column) |
 | `function_groups/` | `fugr` | custom namespace |
 | `enhancements/` | `enho` + `sxci` (minus migrated twins) + `enhc` + `cmod` | custom namespace |
 | `cds/` | `ddls` | custom namespace |
@@ -114,8 +121,33 @@ and BOR type ↔ program links, when the crediting document names the linked obj
 **not** a credit by itself; such gaps are printed with a hint. The report says how each area was covered
 (`own doc`, `via Covers`, `via linked host`). **Orphan** = a doc whose name is no inventory object, with no `**Covers:**` line naming
 a real object and no `<!-- family-doc: … -->` marker. A doc named after a real object of another family is
-accepted and noted. `--strict` fails on any gap, orphan, broken link or non-compliant doc — and passes on a
-correctly documented repository.
+accepted and noted. `--strict` fails on any gap, orphan, broken link, stale pending note or non-compliant
+doc — and passes on a correctly documented repository.
+
+**Loose includes.** An include is loose when no `INCLUDE` chain leads to it from a program, function group,
+class or enhancement of the export: an include that only another loose include includes is loose too.
+Typical cases are customer-exit includes (an SAP program includes them), parts of an object that was not
+exported, and dead code. A loose include is folded into no parent document, so the validator accounts for
+it by itself: `own doc`, `via Covers`, or `named in a document`. One that no document names is listed and
+counted as a gap. The check needs the `included_by` column; with an inventory written by an older
+`extract.py` the report says "not measured" and nothing is counted.
+
+**Out of scope by name.** Each area prints the objects that are out of scope only because their name is in
+no namespace or range in scope (SICF nodes and OData services are left out of this line: standard
+activations are expected there). The real name is always taken from inside the file, never from the file
+name — but a customer object can still carry a name that looks like SAP's. If a listed object is yours, add
+its prefix to `namespaces` in `docs/_abapdoc.json`; a plain prefix such as `XZ` is accepted.
+
+**Pending notes.** A note in the fixed form `` `ZXX_NAME` (document pending) `` — the note directly behind
+the backticked name — is stale once that object has a document: it is listed and fails `--strict`. A note
+in free wording ("doc pending", "pending drill-down", …) is matched by position — in a table row with the
+first object named in the row, else with the nearest object named before it — and listed as *probably
+stale*; because that match is a guess, it never fails `--strict`.
+
+**Covers line, kinds.** A kind beside a name limits the credit to that family: in words (`T-Code`,
+`program`, `class`, `form`, `Adobe form`, …) or as the abapGit type code (`TRAN`, `PROG`, `CLAS`, `FUGR`,
+`ENHO`, `DDLS`, `IWSV`, `SICF`, `SFPF`, `SSFO`, `AQQU`, `WAPA`, `SOBJ`, …). A name in backticks is taken
+exactly as written, including an underscore at its end.
 
 **Objects that deserve no document of their own** (generated proxy classes, trivial wrappers, a Gateway
 SICF node whose whole story is in its service's doc): name them on the `**Covers:**` line of the host they

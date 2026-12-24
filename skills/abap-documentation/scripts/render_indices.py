@@ -274,9 +274,28 @@ RENDER_CONFIG = [
          ("package", "Package"),
          ("include_name", "Include Name"),
          ("descript", "Description"),
+         ("included_by", "Included by"),
          ("file", "Source"),
      ],
-     "Per methodology: includes are folded into using-program docs — no per-include drill-downs."
+     "Per methodology: includes are folded into using-program docs — no per-include drill-downs. "
+     "*Included by* lists the objects of this export whose source has an `INCLUDE` statement for the "
+     "include. An empty cell means nothing in the export includes it (a customer-exit include that an "
+     "SAP program includes, a part of an object that was not exported, or dead code): such a **loose "
+     "include** has no parent document and must be accounted for itself — see `validate.py`."
+    ),
+    ("census.tsv", "object_types.md", "Object Types in the Export",
+     [
+         ("objtype", "Type"),
+         ("objects", "Objects"),
+         ("files", "Files"),
+         ("status", "Status"),
+         ("treatment", "Treatment"),
+     ],
+     "Every abapGit object type present in the export, counted from the file names. `indexed` = the "
+     "extractor writes an inventory for it; `satellite` = folded into the host document named; "
+     "`host, not indexed` = needs a document of its own, but the validator cannot count it; "
+     "`index-only` = no document of its own (rule 9); **`UNCLASSIFIED`** = nobody has decided yet — "
+     "classify it in `docs/_methodology.md` before any count is trusted."
     ),
     ("ddls.tsv", "cds.md", "CDS DDL Views",
      [
@@ -649,7 +668,12 @@ def _cell(v: str) -> str:
 
 
 def _md_link(target: Path, base: Path) -> str:
-    rel = os.path.relpath(target, base).replace("\\", "/")
+    try:
+        rel = os.path.relpath(target, base).replace("\\", "/")
+    except ValueError:
+        # Windows: the index pages are written to another drive than the docs,
+        # so no relative path exists. Link by file URI instead of failing.
+        return Path(target).resolve().as_uri()
     return rel.replace(" ", "%20").replace("#", "%23")
 
 

@@ -88,3 +88,26 @@ highest-consequence instances.
   filter.
 - **Sign tests standing in for indicator fields.** Deriving a classification from the sign of an amount rather
   than from the field that carries it: the two agree until a zero, a reversal or a sign convention differs.
+
+### Before claiming that a predicate never matches
+
+The patterns above are found in the code. This one is made by the reader: a finding that a `WHERE`
+condition "never matches", "always matches" or that a branch is dead, written from a misread line. It is
+worse than a missed defect, because it sends a developer to repair code that works. The compliance script
+cannot see it. Three checks, every time, before such a sentence goes into §9:
+
+1. **Copy, do not retype.** Take the operator and the literals from the source line and quote the line with
+   its number. `<>` read as `=`, `GE` read as `GT`, or one wrong character in a literal turns a correct
+   filter into a "bug".
+2. **Resolve the alias of every field.** In a join, one field name in two tables is two fields:
+   `a~status = 'X' AND b~status = 'Y'` is not a contradiction. Name the table with the field in the finding.
+3. **Follow every branch that fills a variable in the condition.** A variable that is initial on the path
+   you read may be filled by another branch, by a selection-screen default or by the caller.
+
+A claim that has not passed all three is an inference: §11 with its basis, not §9.
+
+### Updates that "clear" fields the client did not send
+
+For an OData service, do not report that an update blanks the properties an app leaves out until the HTTP
+method is known: with MERGE / PATCH the framework reads the entity first and unsent properties keep their
+value; only a PUT replaces the whole entity. The checks are in `reading-grammars.md`, grammar 2.

@@ -141,6 +141,26 @@ The generated DPC/MPC **base** classes are noise — never document them
 NO redefined methods, the service is either pure-CDS-mapped (check the MPC for
 mapped CDS) or dead (flag in §9 Quirks).
 
+**Updates: what happens to the properties the client does not send.** Establish the
+HTTP method before writing that an update clears fields the app leaves out.
+
+- A UI5 OData V2 model (`sap.ui.model.odata.v2.ODataModel`) sends **MERGE** unless
+  `defaultUpdateMethod` is set to `PUT` in the model constructor or the manifest.
+  `update()` has no `method` parameter — a `method: "PUT"` passed there changes
+  nothing; only the legacy `merge: false` switches that one call to PUT.
+- For MERGE / PATCH, the framework's default `PATCH_ENTITY` reads the entity
+  (`GET_ENTITY`), lays the properties that were sent over it and calls
+  `UPDATE_ENTITY` with the merged data: properties that were not sent keep their
+  value. It needs a working read; without one the update fails, it does not blank
+  fields.
+- Unsent properties are lost only with a PUT (a replacement update), or when the
+  service redefines `PATCH_ENTITY`, or when the update method itself ignores part
+  of what it receives.
+
+So read `defaultUpdateMethod` in the app, and look for a `PATCH_ENTITY`
+redefinition in the `_EXT` class, before §9 reports lost data
+([Patch Support](https://help.sap.com/doc/saphelp_hba/1.0/en-US/81/ec4c1e138c4cb09c8b392aab893365/content.htm)).
+
 ---
 
 ## 3. RAP (ABAP RESTful Application Programming) grammar
