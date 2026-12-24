@@ -1,6 +1,6 @@
 {
   "name": "abap-docs",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "SAP ABAP documentation skills for abapGit repositories: repo-wide documentation passes (abap-documentation), single-object drill-downs (abap-document-object) and a module ownership index (abap-module-index).",
   "author": {
     "name": "HassanSaif"

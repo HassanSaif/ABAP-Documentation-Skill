@@ -243,6 +243,13 @@ def scenario(root):
           "init leaves every package at null (= not decided), never at []")
     check("M8", cfg0["naming"].get("custom_namespaces") == ["/ACME/"],
           "init proposes the namespace found in '#acme#' file names")
+    alt = root / "alt" / "other.config.json"
+    rc, out = modindex(root, "--root", ".", "--config", str(alt), "init")
+    check("N12", rc == 0 and alt.exists() and "pass --config" in out,
+          "init writes the config where --config says (it used to ignore the option)", out[-400:])
+    rc2, out2 = modindex(root, "--root", ".", "--config", str(alt), "check")
+    check("N12", rc2 == 0, "the config written through --config is read back by check", out2[-400:])
+    shutil.rmtree(alt.parent, ignore_errors=True)
 
     # ---- step 3/4 of the workflow ----
     rc, out = modindex(root, "run", "--to", "packages")

@@ -2,14 +2,14 @@
 name: abap-document-object
 description: Use this skill to produce or refresh the per-object drill-down for a SINGLE ABAP object (T-Code, OData service, SICF node, BAdI implementation, class, function group, orphan program, or CDS view) without going through the full repo-wide inventory and coverage-audit dance. Triggers on requests like "document T-Code ZXX01", "drill ZCL_FOO_BAR", "write the doc for OData service ZBAR_SRV", "create the per-object doc for BAdI impl ZBADI_X", "refresh the doc for ZPROG_NAME". Apply the 11-section template from the `abap-documentation` skill, write the file to `docs/{area}/{NAME}.md`, and update reciprocal cross-references on linked docs. Do NOT use this skill for repo-wide passes, coverage audits, or "document this whole repo" requests — use `abap-documentation` for those.
 metadata:
-  version: "2.2.0"
+  version: "2.2.1"
 ---
 
 # ABAP Document-Object Skill (one-shot, single object)
 
 The companion skill to `abap-documentation`. Use this when the user wants the drill-down for **one** named object, not a whole pass.
 
-> Written against `abap-documentation` 2.4.0 (its scripts and `references/` files are named below).
+> Written against `abap-documentation` 2.5.0 (its scripts and `references/` files are named below).
 >
 > If the `abap-documentation` skill is installed in this environment, use its embedded 11-section template and `module-vocab.md` directly. If it is NOT available (e.g. only this skill was uploaded), the numbered section list in step 4 below is the binding contract — every section must appear as its own numbered `##` header, using `_Not applicable — <reason>_` where a section doesn't apply.
 
@@ -266,8 +266,11 @@ sibling skill is not installed, write them yourself):
 - under the title / quick-facts block, **`**Covers:** <NAME>, <other objects this document accounts for>`** —
   only when the document accounts for more than the object it is named after (the program behind a T-Code, the
   classes of a BAdI implementation, the provider classes of an OData service). Comma-separated. For an object
-  of another family that has the **same name**, add the kind — `` `<NAME>` (T-Code and program) `` — a shared
-  name alone is not counted;
+  of another family that has the **same name**, add the kind — `` `<NAME>` (T-Code and program) ``, in words
+  or as the abapGit type code (``SFPF `<NAME>` ``) — a shared name alone is not counted. Put every name in
+  backticks, so that a name ending in an underscore is read whole. An object whose document does not exist
+  yet is marked as `` `<NAME>` (document pending) `` and in no other wording; replace the note with the link
+  when the document is written;
 - in §10, **`- **Object set and method:**`** how the object's files were enumerated (the content search of
   step 2) and over which file set;
 - as the last line, the footer **`*Doc version: v1 (Full deep drill) — <YYYY-MM-DD>*`**. A doc that is

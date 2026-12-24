@@ -2,7 +2,7 @@
 name: abap-documentation
 description: Use this skill for repo-wide SAP/ABAP documentation work on abapGit-serialized repositories — full passes producing per-object drill-downs across whole object families (T-Codes, OData services, SICF nodes, enhancements, classes, function groups, CDS views, orphan programs). Triggers on requests like "document this ABAP repo", "create docs for the Z* package", "audit the docs for missing objects", "run a documentation pass", "what's the documentation plan for this project". Apply the methodology end-to-end — inventory → alias-resolution audit → per-object drill-downs following the 11-section template → cross-references → coverage matrix. Output is markdown — per-object `.md` files in `docs/{area}/` plus generated index pages (DOCX rendering is optional). Do NOT use this skill for a single named object ("document T-Code ZXX01", "drill ZCL_FOO_BAR") — use the companion skill `abap-document-object` for that.
 metadata:
-  version: "2.4.0"
+  version: "2.5.0"
 ---
 
 # ABAP Documentation Skill
@@ -155,7 +155,9 @@ A doc that skips any of these tiers is incomplete. Don't produce aggregate prose
    object's centre of gravity. A document that accounts for more than the object it is named after declares the
    others on a `**Covers:**` line (`**Covers:** ZXX_T1, ZXX_REPORT, ZCL_XX_HELPER`) — the validator and the
    index pages credit every name on it. A same-named object of another family is listed with its kind —
-   `` `ZXX_F` (form and print program) `` — because a shared name alone is never a credit. A family document
+   `` `ZXX_F` (form and print program) `` — because a shared name alone is never a credit. Say the kind in
+   words (``Adobe form `ZXX_F` ``) or with the abapGit type code (``SFPF `ZXX_F` ``); put every name in
+   backticks, so that a name ending in an underscore is read whole. A family document
    is named after a real member, or is a catalogue with a
    `**Covers:**` line — never a file named after a stem no object carries. Before creating any doc, search every
    area folder for the name. Full rules: `references/object-families.md` → "Naming and placing a document".
@@ -164,7 +166,7 @@ A doc that skips any of these tiers is incomplete. Don't produce aggregate prose
 
 8. **READMEs in each `docs/<area>/` folder are pure indexes** — pointing at per-object drill-downs, not aggregating their content.
 
-9. **Skip minor DDIC objects** — data elements, domains, search helps, table types, message classes. These are referenced where used (in the parent object's "Source-object table" and "Cross-references") but don't get their own files. Also skip auto-generated DPC/MPC base classes — they ride on their OData service doc.
+9. **Skip minor DDIC objects** — data elements, domains, search helps, table types, message classes. These are referenced where used (in the parent object's "Source-object table" and "Cross-references") but don't get their own files. Also skip auto-generated DPC/MPC base classes — they ride on their OData service doc — and the model class the system generates for a published CDS view (its single method returns the generated query name; `clas.tsv` flags it in the `generated` column): name it in the view's document, it gets no file of its own.
 
 10. **No deferred stubs.** If methodology calls for a URL-routing or pass-through stub (e.g., a SICF node fronting a Z OData service), produce the stub in the same pass. "Add later" notes become permanent gaps. (The typical failure: SICF nodes marked "stub if needed" are never followed up, and the gap outlives every later pass.)
 
@@ -202,13 +204,14 @@ The harness is stdlib-only (no third-party deps), detects the repository layout 
 
 For each object family, the scan captures **both** the on-disk filename AND every hidden friendly-name field from inside the XML (field map: `references/object-families.md`).
 
-**Before trusting the harness output, run the object-type census** (`references/object-families.md` → "Object-type census") and confirm the extractor covers every object type actually present. A family the extractor does not know about produces no error — it simply never appears, and neither do the facts it carries.
+**Before trusting the harness output, read the object-type census.** `extract.py` writes `census.tsv` (rendered as `docs/_index/object_types.md`): every object type present in the export, with its status — `indexed`, `satellite` (folded into a named host), `index-only`, or **`UNCLASSIFIED`**. A type the extractor does not know produces no error anywhere else — it simply never appears, and neither do the facts it carries. For every unclassified type, decide what it is (host, satellite, index-only or out of scope — `references/object-families.md` → "Object-type census") and record the decision in `docs/_methodology.md` before the pass starts.
 
 If the repo already has `docs/_index/raw/*.tsv`, regenerate them — don't trust the snapshot. Compare new vs old; flag any objects added or removed since the last pass.
 
 Output of Phase 1:
 - `docs/_index/raw/<family>.tsv` — one row per object, all logical-name columns populated.
 - `docs/_index/raw/summary.tsv` — counts per family.
+- `docs/_index/raw/census.tsv` — every object type in the export and how it is treated.
 
 Immediately after `extract.py`, render the human-navigable indexes:
 
@@ -231,6 +234,8 @@ For each gap, classify:
 
 This matrix goes into `docs/_methodology.md` (or `docs/COVERAGE.md`) and drives the pass.
 
+**Reconcile the plan with the inventory — before the first drill and again before closing.** Every inventory row sits in exactly one bucket: own document, covered by a named host, index-only, or out of scope. Family by family, the buckets add up to the row count of the TSV, and every source file on disk belongs to an object type the census has classified. A row in no bucket, or a total that is off by one, is a planning error to find now, not at hand-over. On a long pass, hold this with a small script in the repository that places every row or fails; take the document counts from `validate.py`, never from memory.
+
 ### Phase 3: Per-object drill-down
 
 There are **two orthogonal ordering axes** — pick one to structure the pass:
@@ -246,7 +251,7 @@ Work through the coverage matrix in family priority order:
 5. Orphan programs (background jobs, RFC APIs, print drivers, uploaders).
 6. CDS views referenced from any of the above but not yet drilled.
 
-Use family order when the repo has NO existing docs — you're building coverage breadth first.
+Use family order when the repo has NO existing docs — you're building coverage breadth first. The user may choose the tree walk for such a repository instead; 3b says what that needs.
 
 #### 3b. Tree-walk order (default for deep-drill escalations after breadth coverage exists)
 
@@ -264,6 +269,14 @@ When breadth coverage already exists (every object has at least a compact, thin 
 7. **After orphans**, do enhancements, bespoke SICF nodes, OData services, then any remaining host families — in that order.
 
 **Realistic capacity per session:** 1-3 T-Code trees, or one large-fan-in shared-code cluster.
+
+**Tree walk on a repository with no documents** — allowed when the user chooses it. The plan then stands in for breadth coverage: before the first drill, write the tree plan (every entry point, the hosts each tree reaches, and a leftovers list for the hosts no tree reaches) and reconcile it with the inventory (Phase 2). No in-scope object may be outside the plan.
+
+**Order of the trees** is the user's decision — ask: by go-live wave, by process, by module, by the team that is waiting. Without a preference: trees in productive use first, then by the number of in-scope hosts a tree reaches, largest first. Record the order in `docs/_methodology.md`.
+
+**An object reached by several trees** belongs to the first tree in that order that reaches it. Later trees link to its document and never rewrite it. Fix the owner in the plan, before any work is handed out: two workers must never hold the same object.
+
+**A tree with more than 8 documents** is cut into a chain of parts of at most 8, caller before callee. Part *n+1* starts only after part *n* has passed the gate and its sample check. Parts of one tree never run at the same time.
 
 **Token-budget rules (apply in every phase):**
 - For source files > 2000 LOC, do NOT full-read: grep for structure first (`FORM|METHOD|FUNCTION|SELECT|UPDATE|INSERT|MODIFY|DELETE|CALL FUNCTION|AUTHORITY-CHECK|SUBMIT|BREAK-POINT`), then read only the routines that matter for §4.
@@ -303,6 +316,7 @@ After each per-object doc is written:
 - Update the area README index to add the new entry.
 - Update `docs/_methodology.md` coverage matrix.
 - Put a `**Covers:**` line on any doc that accounts for more than the object it is named after (rule 6).
+- An object whose document does not exist yet is marked in one fixed form — `` `ZXX_NAME` (document pending) `` — and in no other wording. When its document is written, replace the note with the link in the same step. The validator reports every pending note whose object is documented by now.
 
 Validate at end of pass — run the validator:
 
@@ -310,16 +324,20 @@ Validate at end of pass — run the validator:
 python "$SKILL_DIR"/scripts/validate.py --repo-root . [--strict]
 ```
 
-It produces four reports:
+When `docs/` lies beside the source folder instead of inside it, give the paths relative to `--repo-root`: `validate.py --repo-root <sources> --index ../docs/_index/raw --docs ../docs` (the same options on `render_indices.py`; `extract.py --output ../docs/_index/raw`). `check_template_compliance.py` needs no sources: give it the folder that holds `docs/` as `--repo-root`.
 
-1. **Coverage** — per doc area, the in-scope objects a document accounts for vs gaps. An object is accounted for by a doc named after it in its own area folder, by a `**Covers:**` line, or — a program — by its T-Code's doc when that doc names it (and the reverse). **Includes are folded into their parent program: counted, never gaps.** Out-of-scope rows (SAP-standard auto-activations, generated `*_DPC`/`*_MPC` base classes, DDIC) are excluded automatically. Scope is the namespaces in scope (hard rule 1) — **Z and Y by default**, plus every namespace listed under "Namespaces in scope" in `docs/_methodology.md`; see "Namespaces in scope — where the list lives" below.
+It produces five reports:
+
+1. **Coverage** — per doc area, the in-scope objects a document accounts for vs gaps. An object is accounted for by a doc named after it in its own area folder, by a `**Covers:**` line, or — a program — by its T-Code's doc when that doc names it (and the reverse). **Includes are folded into their parent program: counted, never gaps** — except a **loose include**, one that no `INCLUDE` chain reaches from a program, function group or class of the export (a customer-exit include that an SAP program includes, a part of an object that was not exported, or dead code). It has no parent document, so it is accounted for itself: say what it does — or that it is unused — in the document it belongs to (the enhancement project for an exit include), and name it on that document's `**Covers:**` line. The validator lists the loose includes that no document names and counts them as gaps. Out-of-scope rows (SAP-standard auto-activations, generated `*_DPC`/`*_MPC` base classes, generated CDS model classes, DDIC) are excluded automatically. Scope is the namespaces in scope (hard rule 1) — **Z and Y by default**, the customer program ranges that do not begin with Z or Y (module pools `SAPMZ*` / `SAPMY*` and their siblings, the infotype range `MP9*`), plus every namespace listed under "Namespaces in scope" in `docs/_methodology.md`; see "Namespaces in scope — where the list lives" below.
+   **Read the line "out of scope by name".** It lists the objects left out only because of their name. A customer object can carry a name that looks like SAP's; if one of yours is on that line, add its prefix to `docs/_abapdoc.json` — the inventory takes the real name from inside the file, but only you know that the name is yours.
 2. **Orphan docs** — `.md` files in `docs/<area>/` that match no inventory object and declare no members. Usually an outdated name, or stale TSVs (re-run `extract.py`).
 3. **Broken links** — every relative markdown link is resolved against the filesystem.
-4. **Template compliance** — the Phase 3.5 check over the whole tree.
+4. **Pending notes** — every "document pending" note that stands beside an object which has a document by now.
+5. **Template compliance** — the Phase 3.5 check over the whole tree.
 
-With `--strict` the validator exits non-zero on any gap, orphan, broken link or non-compliant doc — and exits `0` on a correctly documented repository, so "validator green" is a reachable closing condition. Areas, scope rules, the config file and exit codes: `references/scripts.md`.
+With `--strict` the validator exits non-zero on any gap, orphan, broken link, stale pending note or non-compliant doc — and exits `0` on a correctly documented repository, so "validator green" is a reachable closing condition. Areas, scope rules, the config file and exit codes: `references/scripts.md`.
 
-**Namespaces in scope — where the list lives.** Which namespaces are drilled is the user's decision, recorded under **"Namespaces in scope"** in `docs/_methodology.md` (hard rule 1). That list is authoritative. The scripts cannot read prose, so the same list is kept in `docs/_abapdoc.json` — `{"namespaces": ["/ABC/"]}` — which `validate.py` and `render_indices.py` read on every run; `--namespace /ABC/` adds one for a single run. Whenever a namespace is recorded in `docs/_methodology.md`, add it to `docs/_abapdoc.json` in the same edit; if the two ever differ, `docs/_methodology.md` wins and the JSON file is corrected. Without that entry the validator reports the namespace's objects as out of scope and their docs as orphans.
+**Namespaces in scope — where the list lives.** Which namespaces are drilled is the user's decision, recorded under **"Namespaces in scope"** in `docs/_methodology.md` (hard rule 1). That list is authoritative. The scripts cannot read prose, so the same list is kept in `docs/_abapdoc.json` — `{"namespaces": ["/ABC/"]}` — which `validate.py` and `render_indices.py` read on every run; `--namespace /ABC/` adds one for a single run. An entry is a reserved namespace (`/ABC/`) or a plain name prefix (`XZ`); both are compared with the start of the object's real name. Whenever a namespace is recorded in `docs/_methodology.md`, add it to `docs/_abapdoc.json` in the same edit; if the two ever differ, `docs/_methodology.md` wins and the JSON file is corrected. Without that entry the validator reports the namespace's objects as out of scope and their docs as orphans.
 
 SICF nodes are in scope when their alias or a handler class is in a namespace in scope. If the repo publishes handlers from a partner / add-on namespace that is *not* itself in scope (e.g. `/DBE/`, `/DBME/` — the node is yours, the handler class is the vendor's), add `--sicf-handler-namespace DBE --sicf-handler-namespace DBME` (write the namespace without slashes — Git Bash on Windows rewrites `/DBE/` into a file path; the script normalises either form), or list them under `"sicf_handler_namespaces"` in `docs/_abapdoc.json`, and record that choice in `docs/_methodology.md` so every later pass uses the same scope. This widens the SICF handler test only; the namespace's other objects stay out of scope.
 
@@ -368,7 +386,7 @@ Use this skeleton for every per-object drill-down. A fully worked example of a c
 
 > **Quick facts** · Module: <SD/MM/FI/PM/PS/...> · Type: <T-Code / SICF / OData / BAdI / etc.> · Package: <Z...> · <Key URL or T-Code path> · Handler/Class/CDS: <ZCL_... / standard / etc.> · Source: `<package>/src/<file>`
 
-**Covers:** <only when this document accounts for more than `<NAME>`: every other object it documents, comma-separated — the program behind a T-Code, the classes of a BAdI implementation. Delete the line otherwise.>
+**Covers:** <only when this document accounts for more than `<NAME>`: every other object it documents, comma-separated — the program behind a T-Code, the classes of a BAdI implementation. Names in backticks; for a same-named object of another family add the kind, in words or as the abapGit type code. Delete the line otherwise.>
 
 ---
 
@@ -530,20 +548,21 @@ defects worth grepping for (lock breaking, wrong-alias joins, empty range tables
 15. Wrong-grammar reads — select the grammar from `reading-grammars.md` first.
 16. Reporting a count without the file set it was measured over, or without re-deriving it a second way.
 17. Asserting SAP standard behaviour from memory — look it up, cite it, fold it into the caller (hard rule 2).
+18. Claiming that a condition never matches, always matches or is dead code without the three checks: the operator and the literals copied from the source line (quote the line), the table alias of every field resolved (one field name in two joined tables is two fields), and every branch that fills a variable in the condition followed. A claim that has not passed all three is an inference — §11, not §9 (`references/defect-patterns.md`).
 
 ---
 
 ## Sub-agent dispatch rules
 
-When dispatching sub-agents that generate or upgrade docs:
+When dispatching sub-agents that generate or upgrade docs — **and equally when the work goes to separate worker sessions** (other Claude sessions started for the pass). A worker session inherits this skill no more reliably than a sub-agent does: every rule below binds it, and its brief carries what a dispatch prompt carries.
 
 1. **Every sub-agent prompt MUST require sample-header evidence.** Include this line in every dispatch prompt: *"In your final report, paste the exact `##` section headers of 3 random docs you wrote. This is required — reports without it will be treated as unverified."*
 2. **The parent MUST verify the samples** contain all 11 required numbered section headers before accepting a "CLOSED" claim. If any sample is missing a section, treat the entire batch as unverified and re-run `check_template_compliance.py` on the sub-agent's output paths.
 3. **The parent MUST run the compliance script** on the sub-agent's output paths as part of Phase 3.5, regardless of the sub-agent's own report. Two-stage gate: script always runs; reviewer agent dispatched only on script failure.
-4. **Parallel sub-agents are allowed across object families only where those families do not reference each other in this repository.** Many do — SICF nodes front OData services, classes implement enhancements, CDS views feed services — so either give linked families to one agent, or have every agent write docs only and let the parent add the reciprocal cross-references afterwards, inline.
-5. **Parallel sub-agents within a single tree walk are forbidden.** Reciprocal cross-references become race-prone. Tree walks are always inline.
+4. **Parallel sub-agents are allowed across object families only where those families do not reference each other in this repository.** Many do — SICF nodes front OData services, classes implement enhancements, CDS views feed services — so either give linked families to one agent, or have every agent write docs only and let the parent add the reciprocal cross-references afterwards, inline. Workers that run at the same time — sub-agents or sessions — never edit a file outside their own list: not a linked document, not a README, not an index page. Each reports the links it needs (from, to, one sentence); the parent adds them after the batch.
+5. **Parallel workers within a single tree walk are forbidden.** Reciprocal cross-references become race-prone. A tree is walked by one worker at a time — inline by default; on a pass too large for one session, one worker per tree (or per part of a chain, Phase 3b), and only trees that share no object run side by side.
 6. **When a sub-agent hits an API error or timeout mid-batch**, do NOT accept its partial output as CLOSED. Re-dispatch or continue inline. Run the compliance script on whatever it managed to write before deciding.
-7. **Batch-size cap: ≤ 8 docs (or ≤ 2 T-Code trees) per sub-agent dispatch.** Long batches are where drift happens — the agent stops re-reading source and starts emitting filler. Multiple small dispatches cost roughly the same tokens as one big one but each stays anchored, and a drifted batch loses at most 8 docs instead of 40.
+7. **Batch-size cap: ≤ 8 docs and ≤ 2 T-Code trees per dispatch, whichever is reached first** (a tree of more than 8 documents is cut into a chain — Phase 3b). Long batches are where drift happens — the agent stops re-reading source and starts emitting filler. Multiple small dispatches cost roughly the same tokens as one big one but each stays anchored, and a drifted batch loses at most 8 docs instead of 40.
 8. **Every dispatch prompt MUST enumerate, per object: the object name, its exact source file path(s), AND the applicable reading grammar** (from `reading-grammars.md` — e.g. "classic 1b dialog txn", "SEGW grammar 2", "RAP grammar 3"). The agent must open the source file immediately before writing each doc — never write a doc from memory of an earlier read. An agent that cannot find a listed source path must report it as source-missing, not improvise content.
 9. **Every dispatch prompt MUST include a mid-batch self-gate:** after every 4 docs, the agent runs `check_template_compliance.py --strict --paths <the docs it just wrote>` and fixes any partial/hollow finding before continuing. This costs one cheap script run and stops drift from compounding across the rest of the batch.
 10. **The parent gates each batch with `--paths` on arrival** (not just the end-of-session repo-wide run): `python "$SKILL_DIR"/scripts/check_template_compliance.py --repo-root . --strict --paths <batch docs>`. Hollow findings mean the batch drifted — re-dispatch ONLY the flagged docs with their source paths restated, not the whole batch.
@@ -592,13 +611,13 @@ When asked to document a new ABAP repo or extend an existing one:
 - [ ] Re-read the **Drill-down hard rules** at the top of this skill — they bind every step below.
 - [ ] Read `docs/_methodology.md` if it exists — apply repo-specific deviations. Confirm its **"Namespaces in scope"** list (Z, Y, plus any partner namespace); if the repo holds an unrecorded `/XXX/` namespace, ask the user and record the answer. Keep `docs/_abapdoc.json` (`namespaces`) in step with that list — it is what the scripts read.
 - [ ] Check `docs/_index/sap_standard.md` (create it if absent) — the shared SAP-standard lookup table (hard rule 2).
-- [ ] Phase 1: `extract.py` — regenerate TSVs; check the layout line, any parse warning and the hidden-alias report; run the object-type census.
+- [ ] Phase 1: `extract.py` — regenerate TSVs; check the layout line, any parse warning, the hidden-alias report and the object-type census line; classify every `UNCLASSIFIED` type.
 - [ ] Phase 1: `render_indices.py` — render the index pages.
-- [ ] Phase 2: build/refresh the coverage matrix. Classify every TSV row as substantive / stub / index-only.
+- [ ] Phase 2: build/refresh the coverage matrix. Classify every TSV row as substantive / stub / index-only, and reconcile the buckets with the row counts.
 - [ ] Phase 3: drill substantive objects in priority order — grammar selected first, 11-section template each.
 - [ ] Phase 3: produce same-pass stubs for routing-only objects (no deferrals), each with its tier marker.
 - [ ] **Phase 3.5 (mandatory): `check_template_compliance.py --repo-root . --strict` — exit `0` required. On exit `1` dispatch the reviewer per `reviewer_agent_prompt.md`; exit `2` means the gate did not run.**
 - [ ] Phase 4: reciprocal cross-references on every linked doc; `**Covers:**` lines; area READMEs.
-- [ ] Phase 4: `validate.py --strict` — coverage, orphans, links and compliance all green; then `render_indices.py` again to refresh the `Doc` column.
+- [ ] Phase 4: `validate.py --strict` — coverage (read "out of scope by name" and the loose includes), orphans, links, pending notes and compliance all green; then `render_indices.py` again to refresh the `Doc` column.
 - [ ] Phase 5 (optional, before stakeholder handoff): `render_docx.py`.
 - [ ] Report what was done and what is still open. Propose a commit per family or per phase (never one giant commit). Commit and push **only after the user's explicit OK** (hard rule 9).

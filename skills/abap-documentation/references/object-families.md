@@ -229,7 +229,9 @@ is far more damaging than a missing object: it removes a *fact type* from every 
 
 Extractors index the families they were taught. A repository can contain object types the extractor has never
 heard of, and those types are then absent from every count, every coverage figure and every document — with no
-error anywhere. **Audit the extractor against the filesystem at the start of every pass:**
+error anywhere. `extract.py` therefore counts the object types from the file names and writes `census.tsv`
+(page: `docs/_index/object_types.md`); its output names every type that is neither indexed nor in the table
+below. **Read that census at the start of every pass.** The same count by hand, for a check:
 
 ```bash
 # abapGit writes <object-name>.<objtype>.<rest> -- the type is the SECOND dotted segment,
@@ -244,6 +246,33 @@ particularly for a **whole modern stack** hiding behind unindexed extensions: RA
 `ddlx`) publishes OData endpoints that no SEGW artefact mentions, so a repo's true service surface is the union
 of both families — counting only the classic one can understate it substantially, and the RAP half is the
 transactional half.
+
+**Types without an inventory of their own — where each belongs.** The census marks these as `satellite` or
+`index-only`; the pass still has to put the facts into the host's document.
+
+| Type | What it is | Where it is documented |
+|---|---|---|
+| `STVI`, `SCVI` | transaction variant, screen variant | the T-Code's document: which fields are preset, hidden or locked changes what the user can do |
+| `DIAL` | dialog module | the document of its module pool |
+| `IWPR` | service builder project | the OData service's document |
+| `SRFC` | RFC service registration | the function group's document |
+| `XSLT` | transformation | the document of the program or class that calls it; its own document when it carries mapping logic |
+| `SSST`, `STYL` | Smart Style, SAPscript style | the document of the form that uses it |
+| `CHDO` | change document object | the documents of the programs that write change documents with it |
+| `NROB` | number range object | the documents of the programs that draw numbers from it (§8) |
+| `ENQU` | lock object | the documents of the programs that lock with it |
+| `VIEW` | DDIC view | index-only; named where it is read. A maintenance view rides on its maintenance object |
+| `TYPE`, `PARA` | type group, SPA/GPA parameter | index-only |
+| `AUTH` | authorization field | index-only; named in §7 of the objects that check it |
+| `AVAS`, `APIS` | classification assignment, API release state | index-only; note a release contract on the object's own document |
+| `IOBJ`, `AREA` | BW InfoObject, InfoArea | index-only — a family of their own only when BW modelling is in scope for the pass |
+
+Two types are **hosts without an inventory**: `WDYN` (Web Dynpro component) and `IASP` (Internet service).
+They carry code and need documents of their own, but the validator cannot count them — list their objects in
+the coverage matrix by hand.
+
+A type that is in neither list is `UNCLASSIFIED`. Decide — host, satellite, index-only or out of scope —
+and write the decision into `docs/_methodology.md`; until then no count of the pass is complete.
 
 ---
 

@@ -266,7 +266,11 @@ def cmd_init(args):
     print(L.describe(det, zips, heldout))
 
     data = _proposed_config(root, det, zips, heldout, knowledge)
-    out = pathlib.Path(args.out) if args.out else root / C.CONFIG_NAME
+    # --out names the file to write; without it the global --config does (every
+    # other command reads the config from there), else the default place.
+    target = args.out or args.config
+    out = pathlib.Path(target) if target else root / C.CONFIG_NAME
+    out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists() and not args.force:
         print(f"\n{out} already exists -- refusing to overwrite. Use --force (a "
               f"timestamped backup is kept) or edit it by hand.")
@@ -283,6 +287,9 @@ def cmd_init(args):
     print(f"  packages awaiting a module mapping: {len(data['packages']['map'])}")
     if data["naming"]["custom_namespaces"]:
         print(f"  custom namespaces: {', '.join(data['naming']['custom_namespaces'])}")
+    if out.resolve() != (root / C.CONFIG_NAME).resolve():
+        print(f"\nThe config is not at the default place: pass --config {out} to every "
+              "later command.")
     print("\nNext:")
     print("  1. python modindex.py run --to packages     (scan + map + proposals)")
     print("  2. python modindex.py discover --adopt      (fold proposals into config)")

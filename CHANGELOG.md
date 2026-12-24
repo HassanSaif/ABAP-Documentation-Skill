@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.3.0 — 2026-12-24 — loose includes, customer name ranges, pending notes, worker sessions
+
+Plugin `abap-docs` 1.3.0: `abap-documentation` 2.5.0, `abap-document-object` 2.2.1, `abap-module-index` 1.9.1.
+
+Additions to scope detection, the coverage checks and the rules for parallel work. No command, flag, config key, TSV column, workbook
+sheet or sheet column was renamed or removed; two TSV columns and one TSV file are new.
+
+### abap-documentation 2.5.0, abap-document-object 2.2.1
+
+**Scripts**
+
+- **Customer objects whose name does not begin with Z or Y.** The real name was always read from inside the
+  file; scope was then decided on the Z / Y prefix alone. Programs in the customer ranges for module pools
+  (`SAPMZ*`, `SAPMY*`, `SAPDZ*`, `SAPDY*`, `SAPFZ*`, `SAPFY*`, `SAPUZ*`, `SAPUY*`, `SAPLZ*`, `SAPLY*`) and
+  the infotype range `MP9*` are now in scope. Every area prints an **"out of scope by name"** line with the
+  objects left out because of their name, so that nothing is dropped silently, and `namespaces` /
+  `--namespace` accept a plain name prefix besides `/ABC/`.
+- **Loose includes.** `extract.py` records in `incl.tsv` (`included_by`) which objects include an include;
+  chained `INCLUDE: a, b.` statements and statements inside function groups, classes and enhancements are
+  read. An include that no chain reaches from a host has no parent document: `validate.py` reports how each
+  is accounted for and counts the ones no document names as gaps. An inventory from an older `extract.py`
+  is reported as "not measured".
+- **Object-type census.** `extract.py` writes `census.tsv` (page `object_types.md`): every object type in
+  the export, its number of objects and files, and whether it is indexed, a satellite, index-only or
+  unclassified. Unclassified types are named in the output.
+- **Generated CDS model classes** are flagged (`clas.tsv`, column `generated`) and out of scope, like
+  generated DPC / MPC base classes.
+- **Covers line.** A name in backticks is taken as written, so a name ending in an underscore is credited.
+  abapGit type codes (`SFPF`, `PROG`, `TRAN`, …) are kind words: `SFPF ZX` credits the form ZX when a
+  program has the same name.
+- **Pending notes.** `validate.py` reports every "document pending" note that stands beside an object which
+  has a document by now, and `--strict` fails on them.
+- The `programs` line no longer counts folded includes as out of scope.
+- `render_indices.py` no longer fails on Windows when the index pages are written to another drive than
+  the docs.
+
+**Skill text**
+
+- Tree walk on a repository without documents; order of the trees; an object reached by several trees; a
+  tree larger than one batch (chain of parts).
+- The dispatch rules bind separate worker sessions as well as sub-agents. Workers that run at the same time
+  write only their own files and report the links; the parent adds them.
+- Reconciling the plan with the inventory, before the first drill and before closing.
+- Where the object types without an inventory of their own are documented (transaction and screen variants,
+  dialog modules, transformations, change document and number range objects, and others).
+- `docs/` beside the source folder: which paths to pass.
+- A fixed wording for pending notes.
+- Three checks before a document claims that a condition never matches; and, for OData updates, the HTTP
+  method to establish before reporting that unsent fields are cleared.
+
+### abap-module-index 1.9.1
+
+- `init` writes the config where `--config` says; the option used to be ignored by this one command.
+
 ## 1.2.0 — 2026-12-24 — script fixes, self-tests, module-index 1.9
 
 Plugin `abap-docs` 1.2.0: `abap-documentation` 2.4.0, `abap-document-object` 2.2.0, `abap-module-index` 1.9.0.

@@ -64,6 +64,14 @@ FAMILY_MARKER = "<!-- family-doc:"
 
 CONFIG_NAME = "_abapdoc.json"      # optional, at docs/_abapdoc.json
 DEFAULT_NAMESPACES = ("Z", "Y")
+# Customer name ranges for programs that do NOT begin with Y or Z (SAP Note
+# 16466, "Customer name range for SAP objects"): module pools for screens,
+# dialogs, subroutines and update tasks, the infotype range MP9*, and -- by the
+# SAPL / L naming of function pools -- the main program of a customer function
+# group. A name in one of these ranges is a customer object whatever it looks like.
+CUSTOMER_PROGRAM_PREFIXES = ("SAPMZ", "SAPMY", "SAPDZ", "SAPDY", "SAPFZ", "SAPFY",
+                             "SAPUZ", "SAPUY", "SAPLZ", "SAPLY", "MP9")
+CUSTOMER_INCLUDE_PREFIXES = ("MZ", "MY", "DZ", "DY", "FZ", "FY", "UZ", "UY", "LZ", "LY", "MP9")
 
 # ---------------------------------------------------------------------------
 # Output and input encoding
@@ -184,7 +192,11 @@ def norm_namespace(ns) -> str:
 
 
 def namespaces(cfg: dict | None = None, extra=None) -> tuple[str, ...]:
-    """Name prefixes that mean "custom object": Z, Y and the namespaces in scope."""
+    """Name prefixes that mean "custom object": Z, Y and the namespaces in scope.
+
+    An entry is a reserved namespace (`/ABC/`) or a plain name prefix (`MP9`,
+    `XZ`): both are compared with the start of the object's real name.
+    """
     out = list(DEFAULT_NAMESPACES)
     for ns in list((cfg or {}).get("namespaces") or []) + list(extra or []):
         ns = norm_namespace(ns)
@@ -372,10 +384,10 @@ def parse_covers(text: str) -> list[str]:
     """
     names: list[str] = []
 
-    def add(raw: str) -> None:
-        n = norm_name(raw.strip().strip("`*_ ").strip())
-        if n and n not in names:
-            names.append(n)
+    def add(raw: str, literal: bool = False) -> None:
+        for n in _candidates(raw, literal):
+            if n not in names:
+                names.append(n)
 
     for line in text.splitlines()[:COVERS_SCAN_LINES]:
         m = _COVERS_RE.match(line)
@@ -385,10 +397,30 @@ def parse_covers(text: str) -> list[str]:
         for part in re.split(r"[;,]", re.sub(r"\([^)]*\)", " ", rest)):
             add(part)
         for tok in _BACKTICKED_RE.findall(rest):
-            add(tok)
+            add(tok, literal=True)
         for tok in _NAME_TOKEN_RE.findall(rest.replace("`", " ")):
-            add(tok)
+            add(tok, literal=True)
     return names
+
+
+def _candidates(raw: str, literal: bool = False) -> list[str]:
+    """The object name(s) a piece of a Covers line may stand for.
+
+    Backticks, asterisks and spaces are markdown, never part of a name. An
+    underscore can be either: a name may END in one (`ZXX_FORM_`), while
+    `_ZXX_A_` in running text is emphasis. So a `literal` piece -- text inside
+    backticks, or a token already cut out as a name -- keeps its underscores,
+    and any other piece is offered both ways. A candidate only ever counts when
+    it is the name of an inventory object.
+    """
+    base = raw.strip().strip("`* ").strip()
+    forms = [base] if literal else [base.lstrip("_"), base.strip("_")]
+    out: list[str] = []
+    for f in forms:
+        n = norm_name(f.strip().strip("`* ").strip())
+        if n and n not in out:
+            out.append(n)
+    return out
 
 
 # Kind words on a Covers line -> the doc area they mean. "`ZX` (T-Code and
@@ -411,6 +443,18 @@ _KIND_WORDS = [
 ]
 _KIND_RES = [(area, re.compile(r"(?<![\w-])(?:" + pat + r")(?![\w-])", re.IGNORECASE))
              for area, pat in _KIND_WORDS]
+
+# abapGit object type codes say the kind as well: "SFPF `ZX`" is the Adobe form
+# ZX, "PROG `ZX`" the program. Written in capitals they look like names, so they
+# are read from the name tokens, not from the remaining words.
+_TYPE_CODE_AREAS = {
+    "TRAN": "tcodes", "PROG": "programs", "CLAS": "classes", "FUGR": "function_groups",
+    "ENHO": "enhancements", "ENHC": "enhancements", "SXCI": "enhancements", "CMOD": "enhancements",
+    "DDLS": "cds", "IWSV": "odata", "SRVB": "odata", "SICF": "sicf",
+    "SFPF": "forms", "SSFO": "forms", "FORM": "forms",
+    "AQQU": "queries", "SMTG": "workflow", "WAPA": "bsp", "SOBJ": "bor",
+}
+_TYPE_CODE_RE = re.compile(r"(?<![\w-])(" + "|".join(_TYPE_CODE_AREAS) + r")(?![\w-])", re.IGNORECASE)
 
 
 def _split_top_level(rest: str) -> list[str]:
@@ -445,21 +489,24 @@ def parse_covers_entries(text: str) -> list[tuple[str, frozenset]]:
         for part in _split_top_level(m.group(1)):
             names: list[str] = []
 
-            def add(raw: str) -> None:
-                n = norm_name(raw.strip().strip("`*_ ").strip())
-                if n and n not in names:
-                    names.append(n)
+            def add(raw: str, literal: bool = False) -> None:
+                for n in _candidates(raw, literal):
+                    if n not in names:
+                        names.append(n)
 
             backticked = _BACKTICKED_RE.findall(part)
             no_ticks = _BACKTICKED_RE.sub(" ", part)
             tokens = _NAME_TOKEN_RE.findall(no_ticks)
             # the words of the part with every name removed: that is where kinds are
             words = _NAME_TOKEN_RE.sub(" ", no_ticks)
-            areas = frozenset(a for a, rx in _KIND_RES if rx.search(words))
+            # ... and in the capitals themselves: "the BSP application and SICF node"
+            # names two kinds, although both words look like names
+            areas = frozenset([a for a, rx in _KIND_RES if rx.search(words) or rx.search(no_ticks)]
+                              + [_TYPE_CODE_AREAS[c.upper()] for c in _TYPE_CODE_RE.findall(no_ticks)])
             for tok in backticked:
-                add(tok)
+                add(tok, literal=True)
             for tok in tokens:
-                add(tok)
+                add(tok, literal=True)
             # the whole part without its parentheses: a name with spaces (template IDs)
             add(re.sub(r"\([^)]*\)", " ", part))
             for n in names:
@@ -559,8 +606,11 @@ def inventory(index_dir: Path, ns: tuple[str, ...], sicf_handler_ns: tuple[str, 
               -- a doc named after one of these is never an orphan
     """
     index_dir = Path(index_dir)
-    inv = {area: {"in_scope": {}, "known": set(), "out_of_scope": 0, "families": []}
+    inv = {area: {"in_scope": {}, "known": set(), "out_of_scope": 0, "families": [],
+                  "named_out": []}
            for area, _ in DOC_AREAS}
+    prog_ns = tuple(ns) + CUSTOMER_PROGRAM_PREFIXES
+    incl_ns = prog_ns + CUSTOMER_INCLUDE_PREFIXES
 
     def feed(area, tsv, name_cols, scope, family=None):
         rows = read_tsv(index_dir / tsv)
@@ -576,6 +626,11 @@ def inventory(index_dir: Path, ns: tuple[str, ...], sicf_handler_ns: tuple[str, 
                 inv[area]["in_scope"].setdefault(name, fam)
             else:
                 inv[area]["out_of_scope"] += 1
+                # left out because of its NAME: shown by the validator, so that a
+                # customer object in a range nobody listed is never dropped silently
+                if area not in ("sicf", "odata") and not is_custom(
+                        name, prog_ns if area == "programs" else ns):
+                    inv[area]["named_out"].append(name)
         return rows
 
     custom = lambda r, n: is_custom(n, ns)
@@ -585,19 +640,45 @@ def inventory(index_dir: Path, ns: tuple[str, ...], sicf_handler_ns: tuple[str, 
     # Programs: executables, module pools and subroutine pools are hosts.
     # Includes (SUBC = I) are folded into their parent: known, never a gap.
     prog = feed("programs", "prog.tsv", ("progname",),
-                lambda r, n: is_custom(n, ns) and (r.get("subc") or "").strip() in ("1", "M", "S"))
+                lambda r, n: is_custom(n, prog_ns) and (r.get("subc") or "").strip() in ("1", "M", "S"))
+    is_incl = lambda r: (r.get("subc") or "").strip() == "I"
     includes = {norm_name(r.get("progname")) for r in prog
-                if (r.get("subc") or "").strip() == "I" and is_custom(r.get("progname"), ns)}
-    for r in read_tsv(index_dir / "incl.tsv"):
+                if is_incl(r) and is_custom(r.get("progname"), incl_ns)}
+    # an include is folded into its parent: neither out of scope nor a host
+    inv["programs"]["out_of_scope"] -= sum(1 for r in prog if is_incl(r) and norm_name(r.get("progname")))
+    include_names = {norm_name(r.get("progname")) for r in prog if is_incl(r)}
+    inv["programs"]["named_out"] = [n for n in inv["programs"]["named_out"] if n not in include_names]
+    incl_rows = read_tsv(index_dir / "incl.tsv")
+    included_by: dict[str, list[str]] = {}
+    for r in incl_rows:
         n = norm_name(r.get("include_name"))
         if n:
             inv["programs"]["known"].add(n)
-            if is_custom(n, ns):
+            include_names.add(n)
+            if is_custom(n, incl_ns):
                 includes.add(n)
+            included_by[n] = [norm_name(p) for p in (r.get("included_by") or "").split(",") if p.strip()]
     inv["programs"]["includes"] = includes
+    # Loose includes: no INCLUDE chain leads to them from a program, function
+    # group or class of this export. Known only when the inventory carries the
+    # `included_by` column (extract.py of this version); None = not measured.
+    if incl_rows and "included_by" in incl_rows[0]:
+        reached: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for n, parents in included_by.items():
+                if n not in reached and any(p not in include_names or p in reached for p in parents):
+                    reached.add(n); changed = True
+        inv["programs"]["loose_includes"] = {n for n in includes if n not in reached}
+    else:
+        inv["programs"]["loose_includes"] = None
     # Classes: generated Gateway base classes ride on their service's doc.
+    # ... and so do the model classes the system generates for a published CDS
+    # view (`generated` column): nothing in them is hand-written.
     feed("classes", "clas.tsv", ("clsname",),
-         lambda r, n: is_custom(n, ns) and not (r.get("is_dpc_mpc") or "").strip())
+         lambda r, n: is_custom(n, ns) and not (r.get("is_dpc_mpc") or "").strip()
+         and not (r.get("generated") or "").strip())
     feed("function_groups", "fugr.tsv", ("fugr_name",), custom)
     # Enhancements: four families. A migrated classic BAdI is serialized twice
     # (SXCI and ENHO) under names that may differ; the ENHO's mig_badi_impl
@@ -691,7 +772,10 @@ def compute_coverage(index_dir, docs_dir, ns, cfg=None) -> dict:
         reverse), or a BOR type and its program likewise -- provided the
         crediting doc names it and is not a pointer doc (Thin / Stub without
         the 11 sections).
-    Includes are informational: never a gap, never an orphan.
+    Includes are folded into their parent: never a gap, never an orphan -- except
+    a LOOSE include, one that nothing in the export includes. It has no parent
+    document to be folded into, so it must be accounted for itself: a doc of its
+    name, a Covers line, or at least a document that names it.
 
     Returns {"areas": {area: {...}}, "how": {(area, name): (kind, doc_path)}}.
     """
@@ -785,6 +869,25 @@ def compute_coverage(index_dir, docs_dir, ns, cfg=None) -> dict:
     for area in home_areas:
         all_known |= inv[area]["known"]
 
+    # loose includes: where is each one accounted for?
+    loose = inv["programs"].get("loose_includes")
+    loose_report = None
+    if loose is not None:
+        mentioned: set[str] = set()
+        for text in text_of.values():
+            mentioned.update(re.findall(r"[A-Z0-9_/#]{3,}", text))
+        kinds = {"doc": 0, "covers": 0, "mention": 0}
+        unaccounted = []
+        for n in sorted(loose):
+            c = credit(n, "programs")
+            if c:
+                kinds[c[0]] += 1
+            elif n in mentioned:
+                kinds["mention"] += 1
+            else:
+                unaccounted.append(n)
+        loose_report = {"total": len(loose), "by_kind": kinds, "unaccounted": unaccounted}
+
     areas = {}
     for area in home_areas:
         a = inv[area]
@@ -813,13 +916,16 @@ def compute_coverage(index_dir, docs_dir, ns, cfg=None) -> dict:
             "samename_hint": sorted(n for n in gaps if n in by_stem),
             "gaps": gaps,
             "out_of_scope": a["out_of_scope"],
+            "named_out": sorted(set(a["named_out"])),
+            "loose_includes": loose_report if area == "programs" else None,
             "orphans": orphans,
             "misfiled": misfiled,
             "family_docs": family_docs,
             "includes": len(a.get("includes", ())),
             "docs": len(docs.get(area, {})),
         }
-    return {"areas": areas, "how": how, "by_stem": by_stem, "covers_of": covers_of}
+    return {"areas": areas, "how": how, "by_stem": by_stem, "covers_of": covers_of,
+            "known": all_known, "docs": docs}
 
 
 def _count_kinds(how: dict, area: str) -> dict:
