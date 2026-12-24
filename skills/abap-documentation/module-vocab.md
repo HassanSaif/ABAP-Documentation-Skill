@@ -201,6 +201,22 @@
 
 ---
 
+## Other partner / industry add-on namespaces (`/XYZ/…`)
+
+> If you encounter any other partner namespace (objects named `/XYZ/...`), that is an add-on product sitting on top of the standard modules. Whether it is drilled is the user's decision, recorded under "Namespaces in scope" in `docs/_methodology.md` (hard rule 1) — ask before drilling an unrecorded one. Where the namespace is not in scope, or its source is not in the export, treat its behaviour as black-box partner code — document the **functional purpose / consumer / data domain**, not the implementation — and say in §11 that the add-on's behaviour could not be read.
+
+**What the consultant cares about:**
+- Which standard module the add-on extends (SD, PM, MM, …) and which standard documents it creates or changes.
+- The add-on's own master data, and where the custom code reads or writes it.
+- Which custom objects exist only to adapt the add-on: enhancements of its exits, wrappers around its APIs.
+
+**Tables most likely to mention:**
+- The add-on's tables in its own namespace (confirm in the repo), plus the standard tables of the module it extends.
+
+**In the scripts:** a namespace recorded as in scope is mirrored in `docs/_abapdoc.json` (`"namespaces"`), so the validator counts its objects. A vendor namespace that is not in scope stays out of that list; if SICF nodes are published on its handler classes, name it with `--sicf-handler-namespace` instead (`references/scripts.md`).
+
+---
+
 ## Cross-cutting topics
 
 ### Workflows (SAP Business Workflow)

@@ -28,6 +28,8 @@ import pathlib
 import re
 import sys
 
+from . import names as N
+
 CONFIG_NAME = "module-index.config.json"
 SCHEMA = "abap-module-index/1"
 
@@ -88,6 +90,14 @@ DEFAULT_TUNING = {
     "stub_max_loc": 20,
     "content_deep_tables": 5,
     "content_deep_needs_call": True,
+    # Corroboration (R7C): a module named by an independent rule (name, family, anchor,
+    # entry) AND confirmed by what the code itself touches -- a standard table it reads
+    # or writes, or the standard data elements its own structures are typed with -- is
+    # raised to AUTHORITATIVE. Two independent sources agreeing is a different claim
+    # from either alone; a read by itself still only reinforces. OFF by default: switch
+    # it on for an estate where the content-vs-name agreement gate has been measured
+    # high, and quote that measurement next to the switch.
+    "content_corroboration": False,
 }
 
 DEFAULT_THRESHOLDS = {
@@ -195,7 +205,33 @@ class Config:
         pk = data.get("packages", {})
         self.package_providers = pk.get("providers", [])
         self.package_strip_prefixes = [s.upper() for s in pk.get("strip_prefixes", [])]
-        self.package_modules = {kk.upper(): vv for kk, vv in pk.get("map", {}).items()}
+        # "Not decided yet" and "decided: this package carries no module" are different
+        # answers and must not share a value. `null` is the first, `[]` the second.
+        # If `init` wrote `[]` for every package it found, a package nobody had looked
+        # at would count as mapped everywhere -- the unmapped-package gate would pass
+        # with 0 while much of the estate had no package signal.
+        #
+        # A config written by a version without `null` cannot be read both ways: there,
+        # leaving a parked package at `[]` is also how a human said "no module". So `[]` is
+        # ALWAYS taken as the decision -- such a config behaves exactly as it did --
+        # and the packages that are `[]` while still listed under
+        # _packages_needing_a_decision are reported, so the owner can confirm each one
+        # (delete it from that list) or reopen it (set it to null).
+        parked = {str(e.get("package", "")).upper()
+                  for e in (data.get("_packages_needing_a_decision") or [])
+                  if isinstance(e, dict)}
+        self.package_modules, self.undecided_packages = {}, set()
+        self.unconfirmed_empty_packages = set()
+        for kk, vv in (pk.get("map") or {}).items():
+            key = kk.upper()
+            if isinstance(vv, str):
+                vv = [vv]
+            if vv is None:
+                self.undecided_packages.add(key)
+                continue
+            if not vv and key in parked:
+                self.unconfirmed_empty_packages.add(key)
+            self.package_modules[key] = list(vv)
         self.excluded_packages = {s.upper() for s in pk.get("excluded", [])} | {
             s.upper() for s in knowledge.get("third_party", {}).get("packages", [])}
 
@@ -206,6 +242,15 @@ class Config:
         # sources silently drops whichever half is not read.
         nk = merge(knowledge.get("naming", {}), data.get("naming", {}))
         self.custom_prefixes = tuple(nk.get("custom_prefixes", ["Z", "Y"]))
+        # The site's own namespaces ('/ACME/'). An object in one of them is custom code
+        # whatever its name starts with; any other namespace is standard unless the name
+        # after it starts with a custom prefix. Registered once, because the custom-ness
+        # test is called from every step.
+        N.set_custom_namespaces(nk.get("custom_namespaces", []))
+        self.custom_namespaces = N.custom_namespaces()
+        self.sap_namespaces = tuple(
+            "/" + str(s).strip().strip("/").upper() + "/"
+            for s in knowledge.get("sap_namespaces", []))
         # Objects a human declares to be plumbing. The fan-in gate finds most of them
         # automatically, but it fires at an absolute in-degree, and an estate's central
         # utility can sit just under that line while still being called from everywhere
@@ -248,14 +293,73 @@ class Config:
         pats = tp.get("name_patterns", [])
         self.third_party_rx = re.compile("|".join(f"(?:{p})" for p in pats), re.I) \
             if pats else None
+        # Customer objects that merely LOOK like vendored code. '^ZEXCEL' is right for
+        # abap2xlsx's DDIC, and wrong for a customer T-Code 'ZEXCEL_SHEET' (a table-
+        # maintenance transaction) on an estate with no abap2xlsx at all -- it would vanish
+        # from the index as "third-party". Site config only: {"third_party": {"keep_names":
+        # ["ZEXCEL_SHEET"]}}.
+        self.third_party_keep = {s.upper() for s in tp.get("keep_names", [])}
+
+        # --- exclusions -----------------------------------------------------------------
+        # Objects a human decided are not custom business code, for a reason that is not
+        # "third party": SAP-standard OData services merely ACTIVATED in the hub
+        # (IS_SAP_SERVICE=X), generated artefacts, a migration dump. Like third-party
+        # code they get no row and contribute no edges; unlike a silent drop, every one
+        # keeps its label and reason and is counted as ACCOUNTED FOR on the Objects sheet.
+        # Without this state, deliberately excluded objects show up as "unaccounted" and
+        # fail the coverage gate on a correct decision.
+        #   {"label": "...", "reason": "...", "pattern": "^RX", "names": [...],
+        #    "names_file": "relative/to/repo.txt"}   -- any of pattern/names/names_file
+        self.exclusions = []
+        self._excluded_names = {}
+        for ex in data.get("exclusions", []) or []:
+            label = ex.get("label") or "excluded"
+            reason = ex.get("reason") or ""
+            if not reason:
+                raise ConfigError(f"exclusions entry {label!r} has no reason -- an "
+                                  "exclusion without a stated reason is an omission")
+            rx = None
+            if ex.get("pattern"):
+                check_no_control_chars(ex["pattern"], f"exclusions {label!r}")
+                try:
+                    rx = re.compile(ex["pattern"], re.I)
+                except re.error as exc:
+                    raise ConfigError(f"bad exclusions pattern {ex['pattern']!r}: "
+                                      f"{exc}") from exc
+            names = [n.strip().upper() for n in ex.get("names", []) if n.strip()]
+            if ex.get("names_file"):
+                nf = (self.root / ex["names_file"])
+                if not nf.exists():
+                    raise ConfigError(f"exclusions {label!r}: names_file {nf} not found")
+                names += [ln.strip().upper() for ln in
+                          nf.read_text(encoding="utf-8").splitlines()
+                          if ln.strip() and not ln.lstrip().startswith("#")]
+            text = f"excluded: {label} -- {reason}"
+            for n in names:
+                self._excluded_names.setdefault(n, text)
+            self.exclusions.append((rx, text, label, len(names)))
 
         # --- knowledge ----------------------------------------------------------------
         # Deliberately NOT filtered to the configured vocabulary. A rule that names an
         # unconfigured module still fires; attribute.py routes the hit to the proposal
         # register instead of a tick column. That is what keeps the vocabulary open:
         # narrowing modules.core hides a column, it never hides the evidence.
-        self.std_tables = {m.upper(): v for m, v
-                           in knowledge.get("std_tables", {}).items()}
+        # A key may be a special token: '@TECHNICAL' (job and spool tables) resolves to
+        # the site's technical bucket and is dropped when the site has none, so the
+        # shipped knowledge never invents a bucket name. A site that already has a
+        # bucket literally called X_TECH keeps getting those ticks without setting
+        # modules.technical_bucket -- the name earlier versions hard-coded.
+        self.std_tables = {}
+        for m, v in knowledge.get("std_tables", {}).items():
+            mod = m.upper()
+            if mod.startswith("@"):
+                mod = self.resolve_special(mod) or (
+                    "X_TECH" if mod == "@TECHNICAL" and "X_TECH" in self.all_modules
+                    else "")
+                if not mod:
+                    continue
+                mod = mod.upper()
+            self.std_tables[mod] = list(self.std_tables.get(mod, [])) + list(v)
         nond = {t.upper() for t in knowledge.get("non_discriminating_tables", [])}
         self.non_discriminating_tables = nond
         self.table_to_module = {t.upper(): m for m, ts in self.std_tables.items()
@@ -314,6 +418,18 @@ class Config:
             key=len, reverse=True)
         self.std_call_ignore = tuple(s.upper() for s in
                                      knowledge.get("std_call_ignore", []))
+        # Two-letter call prefixes ('ME', 'VA', 'KE') are transaction-code prefixes.
+        # Read against a function-module name they also match ordinary words --
+        # MESSAGE_TEXT_BUILD, VALUE_..., KEY_... -- so for a CALL they need a digit or
+        # an underscore next. Prefixes listed here are real SAP name roots whatever
+        # follows them (every HR* function module is HR).
+        self.std_call_prefixes_any_suffix = {
+            s.upper() for s in knowledge.get("std_call_prefixes_any_suffix", ["HR"])}
+        self.std_call_prefixes_code_only = {
+            s.upper() for s in knowledge.get("std_call_prefixes_code_only", [])}
+        # Name segments that look like a transaction code and are not one.
+        self.std_name_wrapper_stop = {
+            s.upper() for s in knowledge.get("std_name_wrapper_stop", [])}
         self.badi_spots = {kk.upper(): [m.upper() for m in vv]
                            for kk, vv in knowledge.get("badi_spots", {}).items()}
         self.exit_include_prefixes = [
@@ -446,7 +562,28 @@ class Config:
         return self.out_dir / f"{self.out_prefix}{suffix}"
 
     def is_third_party_name(self, name):
+        if (name or "").upper() in self.third_party_keep:
+            return False
         return bool(self.third_party_rx and self.third_party_rx.match(name or ""))
+
+    def exclusion_reason(self, name):
+        """Why an object is out of the index by decision, or None if it is in scope.
+
+        Covers third-party name patterns and the site's `exclusions` list. Excluded
+        PACKAGES are checked by callers, which hold the package map."""
+        n = (name or "").upper()
+        if self.is_third_party_name(n):
+            return "third-party - out of scope"
+        hit = self._excluded_names.get(n)
+        if hit:
+            return hit
+        for rx, text, _label, _cnt in self.exclusions:
+            if rx is not None and rx.match(n):
+                return text
+        return None
+
+    def is_excluded_name(self, name):
+        return self.exclusion_reason(name) is not None
 
     def rel(self, path):
         try:
@@ -466,6 +603,8 @@ class Config:
             "open_vocabulary": self.open_vocabulary,
             "ruled_out": sorted(self.not_modules),
             "packages_mapped": len(self.package_modules),
+            "packages_undecided": len(self.undecided_packages),
+            "custom_namespaces": list(self.custom_namespaces),
             "package_providers": [p.get("type") for p in self.package_providers],
             "families": len(self.families),
             "held_out": bool(self.held_out.get("csv")),
@@ -525,8 +664,11 @@ def validate_data(data, knowledge):
     # vocabulary they become proposals rather than being dropped.
     for pkg, ms in (data.get("packages", {}).get("map") or {}).items():
         if isinstance(ms, str):
-            problems.append(f"packages.map[{pkg}] must be a list, got a string")
-            continue
+            problems.append(f"NOTE packages.map[{pkg}] should be a list, got a string -- "
+                            "read as a one-module list")
+            ms = [ms]
+        if ms is None:
+            continue            # not decided yet -- reported by discover and validate
         for m in ms:
             if m not in vocab:
                 problems.append(f"NOTE packages.map[{pkg}] names {m!r}, which has no "

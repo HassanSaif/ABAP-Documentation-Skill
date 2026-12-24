@@ -7,7 +7,7 @@ grep-per-pattern sweep re-reads every file once per pattern. Everything downstre
 works from the cached TSVs this writes, so re-tuning the rule tables never touches
 src/ again.
 
-Two families of signal used to be extracted by two different tools:
+Two families of signal are easily left to two different tools:
 
   *.abap only          call-graph edges (SUBMIT / INCLUDE / CALL FUNCTION / =>)
   everything else      never read at all
@@ -26,6 +26,7 @@ Outputs (all in the work dir)
 
 import collections
 import csv
+import html
 import json
 import pathlib
 import re
@@ -65,7 +66,7 @@ SINGLE_TAGS = {
     "shlp": ["SHLPNAME", "DDTEXT", "SELMETHOD"],
     "srvd": ["NAME", "DDTEXT"],
     "srvb": ["NAME", "DDTEXT"],
-    "sfpf": ["NAME", "TEXT"],
+    "sfpf": ["NAME", "TEXT", "INTERFACE"],
     "sfpi": ["NAME", "TEXT"],
     "tobj": ["OBJECT", "OBJECT_TEXT", "TEXT", "OBJECTNAME", "TABNAME"],
     "iatu": ["TEMPLATE_NAME", "PROGRAM"],
@@ -100,9 +101,9 @@ MULTI_TAGS = {
     # <TDSPRAS> keys do not pair 1:1 with the titles (the header carries its own), so
     # they cannot simply be zipped. Collect them all and pick a readable one -- see
     # pick_readable_text. Without this a form reports NO short text at all, and SAP's
-    # own sample forms then land in "nothing here": one of them turned out to be
-    # 'Certificate of Origin EU' in twenty-one languages, another named its own print
-    # program 'RFDUZI00' in the title.
+    # own sample forms then land in "nothing here" -- although one is titled
+    # 'Certificate of Origin EU' in every installed language and another names its own
+    # print program 'RFDUZI00' in the title.
     "form": ["TDTITLE"],
     "ssfo": ["TDTITLE", "CAPTION"],
     # An InfoSet lists the standard tables its queries read -- the only place in a
@@ -152,7 +153,9 @@ def find_all(text, tag):
     rx = _TAG_CACHE.get(tag)
     if rx is None:
         rx = _TAG_CACHE[tag] = _tag_re(tag)
-    return [m.strip() for m in rx.findall(text) if m.strip()]
+    # Entities are decoded here, once: '&amp;' in a short text is '&' to a reader, and
+    # 'Sales &amp; Distribution' in a deliverable column reads as a broken export.
+    return [v for v in (html.unescape(m).strip() for m in rx.findall(text)) if v]
 
 
 def find_one(text, tag):
@@ -219,8 +222,27 @@ def strip_comments(code):
     for line in code.splitlines():
         if COMMENT_LINE.match(line):
             continue
-        out.append(TRAILING_COMMENT.sub("", line))
+        out.append(_cut_trailing_comment(line))
     return "\n".join(out)
+
+
+def _cut_trailing_comment(line):
+    """Cut at the first double quote that is NOT inside a literal.
+
+    Cutting `lv = 'say "hi"'. SELECT ...` at the first quote would lose everything
+    after it, including the statement that follows on the same line."""
+    if '"' not in line:
+        return line
+    inside = ""
+    for i, ch in enumerate(line):
+        if inside:
+            if ch == inside:
+                inside = ""
+        elif ch in "'`|":
+            inside = ch
+        elif ch == '"':
+            return line[:i]
+    return line
 
 
 # --- code patterns --------------------------------------------------------------------
@@ -230,8 +252,17 @@ SUBMIT_RX = re.compile(r"^\s*SUBMIT\s+([A-Za-z0-9_/]+)", re.I | re.M)
 INCLUDE_RX = re.compile(r"^\s*INCLUDE\s+([A-Za-z0-9_/]+)", re.I | re.M)
 PERFORM_EXT_RX = re.compile(
     r"\bPERFORM\s+[A-Za-z0-9_]+\s+IN\s+PROGRAM\s+([A-Za-z0-9_/]+)", re.I)
+# The short form of the same call: `PERFORM entry(zxx_hr_payslip_sub)`. A dynamic
+# `PERFORM (lv_form) IN PROGRAM ...` has no name before the parenthesis and is skipped.
+PERFORM_PAREN_RX = re.compile(r"\bPERFORM\s+[A-Za-z0-9_]+\(\s*([A-Za-z0-9_/]+)\s*\)", re.I)
+# An INCLUDE written INTO a string literal: code assembled at runtime and compiled by
+# GENERATE SUBROUTINE POOL / INSERT REPORT. SAP's wage-type reporter does exactly this
+# (`lv_codeline = 'include ZXX_WAGETYPE_EXPORT.'`), and the include has no other consumer.
+GEN_INCLUDE_RX = re.compile(r"'\s*INCLUDE\s+([A-Za-z0-9_/]+)\s*\.?\s*'", re.I)
 CALL_FM_RX = re.compile(r"\bCALL\s+FUNCTION\s+'([^']+)'", re.I)
-STATIC_CALL_RX = re.compile(r"\b([A-Za-z_][A-Za-z0-9_/]*)\s*=>", re.I)
+# The optional leading slash keeps a namespaced class whole: without it
+# '/acme/cl_order=>run( )' is captured as 'acme/cl_order', a name no object has.
+STATIC_CALL_RX = re.compile(r"(?<![\w/])(/?[A-Za-z_][A-Za-z0-9_/]*)\s*=>", re.I)
 CREATE_OBJECT_RX = re.compile(
     r"\bCREATE\s+OBJECT\s+[\w<>-]+\s+TYPE\s+([A-Za-z0-9_/]+)", re.I)
 # Only custom form names. A bare `FORM = '...'` also matches the ALV callback
@@ -257,23 +288,131 @@ FORMNAME_RX = re.compile(
 # The write patterns match internal tables too (`INSERT lt_items`), which is why the
 # result is intersected with the known standard-table set. That intersection IS the
 # filter -- without it this rule would fire on every ABAP program ever written.
-WRITE_RX = [
-    re.compile(r"\b(?:INSERT|MODIFY)\s+(?:INTO\s+)?([A-Za-z0-9_/]+)", re.I),
+HR_ITOP_RX = re.compile(r"CALL\s+FUNCTION\s+'(HR_INFOTYPE_OPERATION|HR_MAINTAIN_MASTERDATA|"
+                        r"HR_PSBUFFER_INITIALIZE)'", re.I)
+INFTY_LIT_RX = re.compile(r"\bINFTY\s*=\s*'(\d{4})'", re.I)
+
+# What counts as a WRITE, and what does not.
+#
+# Matching INSERT/MODIFY/UPDATE/DELETE followed by any name and intersecting the
+# result with the standard-table list is not enough. The intersection removes
+# `INSERT lt_items`, but not an internal table or a work area that is NAMED after a
+# standard table -- `DATA vbak TYPE STANDARD TABLE OF vbak ... DELETE vbak WHERE ...`
+# would be reported as a database write to VBAK, at AUTHORITATIVE, with the evidence
+# line 'writes:VBAK'. So the forms are split by whether ABAP itself can tell them apart:
+#
+#   unambiguous   INSERT INTO t / INSERT t FROM ... / UPDATE t / DELETE FROM t
+#                 Open SQL only. No internal-table statement has these shapes.
+#   ambiguous     MODIFY t ... / DELETE t ... / INSERT t.
+#                 the same words operate on an internal table or a header line. These
+#                 count only when `t` is NOT declared as data anywhere in the object
+#                 (or the includes compiled with it) -- or when a `TABLES t` statement
+#                 makes the short form the classic database write from the work area.
+WRITE_SURE_RX = [
+    re.compile(r"\bINSERT\s+INTO\s+([A-Za-z0-9_/]+)", re.I),
+    re.compile(r"\bINSERT\s+([A-Za-z0-9_/]+)\s+FROM\b", re.I),
     re.compile(r"\bUPDATE\s+([A-Za-z0-9_/]+)", re.I),
-    re.compile(r"\bDELETE\s+(?:FROM\s+)?([A-Za-z0-9_/]+)", re.I),
+    re.compile(r"\bDELETE\s+FROM\s+([A-Za-z0-9_/]+)", re.I),
 ]
+WRITE_AMBIGUOUS_RX = [
+    re.compile(r"\bINSERT\s+([A-Za-z0-9_/]+)\s*\.", re.I),
+    re.compile(r"\bMODIFY\s+([A-Za-z0-9_/]+)", re.I),
+    re.compile(r"\bDELETE\s+([A-Za-z0-9_/]+)", re.I),
+]
+# A name declared as data in this source: `x TYPE ...`, `x LIKE ...`, a FORM/FUNCTION
+# table parameter `x STRUCTURE ...`, `BEGIN OF x`, an inline `DATA(x)`.
+DECLARED_RX = [
+    re.compile(r"(?<![\w/<-])([A-Za-z0-9_/]+)\s+(?:TYPE|LIKE|STRUCTURE)\b", re.I),
+    re.compile(r"\bBEGIN\s+OF\s+([A-Za-z0-9_/]+)", re.I),
+    re.compile(r"\bDATA\(\s*([A-Za-z0-9_]+)\s*\)", re.I),
+]
+TABLES_STMT_RX = re.compile(r"^\s*TABLES\b\s*:?([^.]*)\.", re.I | re.M)
+# What feeds the 'tables:' evidence (R7, R7D, R7C, the content/name cross-check) is NOT
+# narrowed: it is every standard table the code REFERENCES -- selected from, joined,
+# typed against (`DATA ls TYPE vbak`), or named as a field prefix. That is a data-model
+# signal, not a claim that the code reads the database, and every threshold and ranking
+# in method.md is measured with exactly this meaning. Narrowing it to SELECT/JOIN takes
+# corroboration, and sometimes the only evidence, away from units whose code is plainly
+# built around a module's documents.
+
+
+def collect_sql(cfg, obj, clean, table_rx):
+    """Record one source's table references, sure writes, ambiguous writes and
+    declarations."""
+    known = cfg.all_std_tables
+    if table_rx:
+        obj.tables.update(t.upper() for t in table_rx.findall(clean))
+    for rx in WRITE_SURE_RX:
+        obj.tables_written.update(t.upper() for t in rx.findall(clean)
+                                  if t.upper() in known)
+    for rx in WRITE_AMBIGUOUS_RX:
+        obj.writes_ambiguous.update(t.upper() for t in rx.findall(clean)
+                                    if t.upper() in known)
+    for rx in DECLARED_RX:
+        obj.declared.update(t.upper() for t in rx.findall(clean) if t.upper() in known)
+    for stmt in TABLES_STMT_RX.findall(clean):
+        # `TABLES x STRUCTURE y` is a FORM/FUNCTION parameter list, not the statement.
+        if re.search(r"\b(STRUCTURE|TYPE|LIKE)\b", stmt, re.I):
+            continue
+        obj.tables_stmt.update(t.upper() for t in re.split(r"[,\s:]+", stmt)
+                               if t.upper() in known)
+
+
+def resolve_ambiguous_writes(cfg, objs, edges):
+    """Decide the MODIFY/DELETE/INSERT short forms, once every file has been read.
+
+    The declaration that makes `MODIFY vbak` an internal-table statement is usually
+    not in the same file: it sits in the TOP include while the statement sits in a
+    form include. So the test runs over the object's include family -- everything
+    compiled together with it: the programs that include it, and everything those
+    include."""
+    children = collections.defaultdict(set)
+    parents = collections.defaultdict(set)
+    for e in edges:
+        if e[2] in ("INCLUDE", "GEN_INCLUDE", "FUGR_INCLUDE"):
+            children[e[0]].add(e[3])
+            parents[e[3]].add(e[0])
+    by_name = collections.defaultdict(list)
+    for (name, _otype), obj in objs.items():
+        by_name[name].append(obj)
+
+    def closure(start, graph):
+        seen, todo = set(start), list(start)
+        while todo:
+            for nxt in graph.get(todo.pop(), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    todo.append(nxt)
+        return seen
+
+    decided = 0
+    for (name, _otype), obj in sorted(objs.items()):
+        if obj.writes_ambiguous:
+            family = closure(closure({name}, parents), children)
+            declared, tables_stmt = set(), set()
+            for member in family:
+                for o in by_name.get(member, ()):
+                    declared |= o.declared
+                    tables_stmt |= o.tables_stmt
+            for t in sorted(obj.writes_ambiguous):
+                if t in tables_stmt or t not in declared:
+                    obj.tables_written.add(t)
+                    decided += 1
+    return decided
+
+
 # Custom tables the code uses, from a TABLES declaration or any DB statement. These
 # matter twice over: they make the table reachable (instead of sitting in Unattached as
 # unexplained DDIC), and the table's NAME carries the estate's naming convention, so a
-# family rule can read it. Four programs titled "Asset Master Data" -- a copy-pasted
-# title -- were attributed FI by the weakest rule in the ladder when the only table they
-# touch is ZXX_WF_PR_CH1, the price-change workflow table. The custom table name was the
-# real signal and nothing was looking at it.
+# family rule can read it. Programs titled "Asset Master Data" -- a copy-pasted title --
+# get attributed FI by the weakest rule in the ladder when the only table they touch is
+# a custom workflow table. The custom table name is the real signal, and without this
+# nothing looks at it.
 CUSTOM_TABLE_RX = [
-    re.compile(r"^\s*TABLES\s*:?\s*([A-Za-z0-9_,\s]+)", re.I | re.M),
-    re.compile(r"\bFROM\s+([A-Za-z0-9_]+)", re.I),
-    re.compile(r"\b(?:INSERT|MODIFY|UPDATE)\s+(?:INTO\s+)?([A-Za-z0-9_]+)", re.I),
-    re.compile(r"\bDELETE\s+FROM\s+([A-Za-z0-9_]+)", re.I),
+    re.compile(r"^\s*TABLES\s*:?\s*([A-Za-z0-9_/,\s]+)", re.I | re.M),
+    re.compile(r"\bFROM\s+([A-Za-z0-9_/]+)", re.I),
+    re.compile(r"\b(?:INSERT|MODIFY|UPDATE)\s+(?:INTO\s+)?([A-Za-z0-9_/]+)", re.I),
+    re.compile(r"\bDELETE\s+FROM\s+([A-Za-z0-9_/]+)", re.I),
 ]
 
 # Outbound RFC: CALL FUNCTION 'X' DESTINATION 'Y'. The DESTINATION addition is the
@@ -299,7 +438,7 @@ OO_PATTERNS = [
 ]
 INTERFACES_RX = re.compile(r"\bINTERFACES\s*:?\s*([^.]*)", re.I)
 
-# IDoc naming is the most discriminating content signal a retail or integration estate
+# IDoc naming is the most discriminating content signal an IDoc-heavy estate
 # has, and the table rules are blind to it: a segment type is a DDIC structure, not a
 # table, so `ls_seg TYPE e1kna1m` and `pi_mestyp = 'WBBDLD'` read as nothing at all.
 # Both forms appear the same way in every estate -- as a type reference or as a literal
@@ -313,7 +452,8 @@ class Obj:
     __slots__ = ("name", "otype", "tags", "texts", "tables", "tables_written",
                  "std_calls", "loc", "forms", "msg_classes", "auth_objs", "fm_calls",
                  "literals", "oo_refs", "ext_comm", "ztables", "files", "paths",
-                 "idoc_refs", "data_elements", "field_names")
+                 "idoc_refs", "data_elements", "field_names",
+                 "writes_ambiguous", "declared", "tables_stmt")
 
     def __init__(self, name, otype):
         self.name, self.otype = name, otype
@@ -333,20 +473,30 @@ class Obj:
         self.idoc_refs = set()
         self.data_elements = set()
         self.field_names = set()
+        self.writes_ambiguous = set()   # MODIFY/DELETE/INSERT short forms, undecided
+        self.declared = set()           # standard-table names declared as data here
+        self.tables_stmt = set()        # names in a TABLES statement
         self.loc = 0
         self.files = 0
         self.paths = []
 
 
-def _custom_name_class(prefixes):
-    """Regex fragment matching a custom object name, e.g. '[ZY][A-Za-z0-9_]{3,}'."""
+def _custom_name_class(prefixes, namespaces=()):
+    """Regex fragment matching a custom object name.
+
+    '[ZY][A-Za-z0-9_]{3,}', optionally behind any namespace ('/NS/ZFOO'), plus every
+    name inside one of the site's own namespaces ('/ACME/CL_ORDER')."""
     cls = "".join(sorted({p.upper() for p in prefixes} | {p.lower() for p in prefixes}))
-    return f"[{cls}][A-Za-z0-9_]{{3,}}"
+    plain = f"(?:/[A-Za-z0-9_]+/)?[{cls}][A-Za-z0-9_]{{3,}}"
+    if not namespaces:
+        return f"(?:{plain})"
+    own = "|".join(re.escape(ns) for ns in namespaces)
+    return f"(?:(?i:{own})[A-Za-z0-9_]{{2,}}|{plain})"
 
 
 def run(cfg, verbose=True):
     parse = N.make_parser(cfg.known_types)
-    nameclass = _custom_name_class(cfg.custom_prefixes)
+    nameclass = _custom_name_class(cfg.custom_prefixes, cfg.custom_namespaces)
     z_literal_rx = re.compile(rf"'({nameclass})'")
     # `TYPE <something>` in ABAP. Captured whole and filtered afterwards rather
     # than built into the pattern, because the knowledge base holds data-element
@@ -355,7 +505,7 @@ def run(cfg, verbose=True):
     # through the estate's own naming rules instead, where they belong.
     de_prefixes = tuple(e for e, _m in cfg.std_data_elements)
     de_rx = re.compile(r"\bTYPE\s+(?:LINE\s+OF\s+|TABLE\s+OF\s+)?([A-Za-z][\w/]{2,})\b")
-    z_name_rx = re.compile(rf"\b({nameclass})\b")
+    z_name_rx = re.compile(rf"(?<![\w/])({nameclass})\b")
     oo_rx = [(kind, re.compile(pat.replace("{N}", nameclass), re.I))
              for kind, pat in OO_PATTERNS]
     table_rx = (re.compile(r"\b(" + "|".join(sorted(cfg.table_to_module, key=len,
@@ -367,6 +517,7 @@ def run(cfg, verbose=True):
     fm_to_fugr = {}
     fugr_includes = {}
     unparsed = collections.Counter()
+    unknown = {}         # (name, TYPE) -> [files, example path]: types not in the knowledge base
     seen_files = set()   # basename -> a mirrored sub-package folder must not double-count
     mirrored = 0
 
@@ -384,6 +535,13 @@ def run(cfg, verbose=True):
         parsed = parse(path.name)
         if parsed is None:
             unparsed[path.suffix.lower()] += 1
+            # A file shaped like an abapGit object whose type is not listed is an
+            # object this index does not model. Count it by name, so the deliverable
+            # can say so instead of the object simply not being there.
+            ukey = N.unknown_type_of(path.name, cfg.known_types)
+            if ukey:
+                rec = unknown.setdefault(ukey, [0, cfg.rel(path)])
+                rec[0] += 1
             continue
         # package.devc.xml is the package itself, not an object in it. Parsed naively
         # it becomes an object called PACKAGE of type DEVC, once per folder.
@@ -412,11 +570,13 @@ def run(cfg, verbose=True):
             code = decode(path)
             obj.loc += sum(1 for ln in code.splitlines() if ln.strip())
             clean = strip_comments(code)
-            if table_rx:
-                obj.tables.update(t.upper() for t in table_rx.findall(clean))
-            for rx in WRITE_RX:
-                for t in rx.findall(clean):
-                    t = t.upper()
+            collect_sql(cfg, obj, clean, table_rx)
+            # HR master data is written through the infotype API, never by Open SQL:
+            # HR_INFOTYPE_OPERATION / HR_MAINTAIN_MASTERDATA with INFTY = 'nnnn' writes
+            # PAnnnn. Without this, every PA uploader reads as "reads PA2001" (LOW).
+            if HR_ITOP_RX.search(clean):
+                for nr in INFTY_LIT_RX.findall(clean):
+                    t = f"PA{nr}"
                     if t in cfg.all_std_tables:
                         obj.tables_written.add(t)
             for kw, tc in CALL_TCODE_RX.findall(clean):
@@ -438,8 +598,11 @@ def run(cfg, verbose=True):
                 obj.std_calls.add(t)
                 edges.append((obj.name, obj.otype, "INCLUDE", t, "PROG", "code",
                               path.name))
-            for t in PERFORM_EXT_RX.findall(clean):
+            for t in PERFORM_EXT_RX.findall(clean) + PERFORM_PAREN_RX.findall(clean):
                 edges.append((obj.name, obj.otype, "PERFORM_IN_PROG", t.upper(),
+                              "PROG", "code", path.name))
+            for t in GEN_INCLUDE_RX.findall(clean):
+                edges.append((obj.name, obj.otype, "GEN_INCLUDE", t.upper(),
                               "PROG", "code", path.name))
             for fm in CALL_FM_RX.findall(clean):
                 fm = fm.upper()
@@ -479,7 +642,8 @@ def run(cfg, verbose=True):
                 for hit in rx.findall(clean):
                     for tok in re.split(r"[,\s]+", hit):
                         tok = tok.strip().upper()
-                        if tok and N.is_custom(tok, cfg.custom_prefixes)                                 and tok != obj.name:
+                        if tok and N.is_custom(tok, cfg.custom_prefixes) \
+                                and tok != obj.name:
                             obj.ztables.add(tok)
             for kind, rx in oo_rx:
                 for m in rx.findall(clean):
@@ -487,6 +651,40 @@ def run(cfg, verbose=True):
             for block in INTERFACES_RX.findall(clean):
                 for m in z_name_rx.findall(block):
                     obj.oo_refs.add(("IMPLEMENTS", m.upper()))
+            # --- framework facts: WHO calls code that nothing in the repo calls --------
+            # A class or function group with no inbound edge is usually not dead: SAP
+            # calls it through configuration no export contains. What it inherits,
+            # implements or is named after says which framework that is -- a BAdI
+            # (IF_BADI_INTERFACE), the HR infotype framework (CL_HRPA_INFOTYPE_NNNN),
+            # workflow (IF_WORKFLOW), a RAP custom entity (IF_RAP_QUERY_PROVIDER), an ICF
+            # handler (IF_HTTP_EXTENSION), a BTE (SAMPLE_INTERFACE_nnnnnnnn), a workflow
+            # agent rule (AC_CONTAINER + ACTOR_TAB). Standard targets only: custom
+            # superclasses and interfaces are already INHERITS / IMPLEMENTS edges.
+            if obj.otype == "CLAS":
+                for m in re.finditer(r"\bINHERITING\s+FROM\s+([/\w]+)", clean, re.I):
+                    t = m.group(1).upper()
+                    if not N.is_custom(t, cfg.custom_prefixes):
+                        edges.append((obj.name, "CLAS", "CLASS_SUPER", t, "STD", "code",
+                                      path.name))
+                for block in INTERFACES_RX.findall(clean):
+                    # 'INTERFACES: if_a, if_b DATA VALUES x = 1.' -- the name is the
+                    # first word of each comma-separated part; the rest is additions.
+                    for part in block.split(","):
+                        words = re.findall(r"[/\w]+", part)
+                        t = words[0].upper() if words else ""
+                        if t and not N.is_custom(t, cfg.custom_prefixes):
+                            edges.append((obj.name, "CLAS", "CLASS_INTF", t, "STD",
+                                          "code", path.name))
+            if obj.otype == "FUGR":
+                for m in re.finditer(r"^\s*FUNCTION\s+([/\w]+)\s*\.", clean,
+                                     re.I | re.M):
+                    fm = m.group(1).upper()
+                    edges.append((obj.name, "FUGR", "FUGR_FUNCTION", fm, "FUNC",
+                                  "code", path.name))
+                    if re.search(r"\bACTOR_TAB\b", code, re.I) and \
+                            re.search(r"\bAC_CONTAINER\b", code, re.I):
+                        edges.append((obj.name, "FUGR", "WF_AGENT_RULE", fm, "FUNC",
+                                      "code", path.name))
             upper = clean.upper()
             for marker, label in cfg.external_comm:
                 if marker == "CALL FUNCTION_DESTINATION":
@@ -515,6 +713,24 @@ def run(cfg, verbose=True):
             obj.loc += sum(1 for ln in srcx.splitlines() if ln.strip())
             if re.search(r"@OData\.publish\s*:\s*true", srcx, re.I):
                 obj.tags["ODATA_PUBLISH"] = "X"
+            # A CDS extension's defining fact is the view it EXTENDS -- usually a
+            # standard app view (C_JOURNALENTRYITEMBROWSER, E_JOURNALENTRYITEM,
+            # NSDM_E_MSEG). The .baseinfo lists only the base view's own sources, so
+            # without this edge a key-user field extension (ZZ1_*) on the journal-entry
+            # app has nothing pointing at FI. This is also where a "standard" Fiori app
+            # is actually customised: the service registration stays standard, the
+            # extension carries the change.
+            # A CDS custom entity names the ABAP class that answers its queries; that
+            # class is otherwise referenced by nothing and looks like dead code.
+            for m in re.finditer(r"@ObjectModel\.query\.implementedBy\s*:\s*"
+                                 r"'ABAP:([/\w]+)'", srcx, re.I):
+                edges.append((obj.name, "DDLS", "CDS_QUERY_IMPL", m.group(1).upper(),
+                              "CLAS", "metadata", path.name))
+            if parsed.ext == "asddls":
+                for m in re.finditer(r"^\s*extend\s+(?:view\s+(?:entity\s+)?|custom\s+entity\s+)"
+                                     r"([/\w]+)\s+with\b", srcx, re.I | re.M):
+                    edges.append((obj.name, "DDLS", "CDS_EXTENDS", m.group(1).upper(), "",
+                                  "metadata", path.name))
             continue
 
         if parsed.ext != "xml":
@@ -536,6 +752,58 @@ def run(cfg, verbose=True):
             readable = pick_readable_text(text)
             if readable:
                 obj.texts.insert(0, readable)
+
+        # An Adobe form interface is defined by the data it is handed: each parameter's
+        # <TYPENAME> (ZXX_HR_COMP_STR, PA0001, ...). Without these edges the
+        # interface points at nothing, and the structures it is typed with -- whose
+        # fields say exactly what data the form prints -- have no consumer.
+        # A maintenance object names its generated table-maintenance function group
+        # (<AREA>). Without the edge every TMG function group looks unreached.
+        if otype == "tobj":
+            area = (find_one(text, "AREA") or "").strip().upper()
+            if area:
+                edges.append((obj.name, "TOBJ", "TMG_AREA", area, "FUGR", "metadata",
+                              path.name))
+
+        # A form names its interface (<INTERFACE>); without this edge a form and the
+        # interface it is built on are two unrelated units. It also rescues the
+        # same-name driver: program ZXX_HR_FORM prints form ZXX_HR_FORM, the index is
+        # name-keyed, so the program's own walk reaches ZXX_HR_FORM_INTF through it.
+        if otype == "sfpf" and parsed.subtype == "":
+            intf = (obj.tags.get("INTERFACE") or "").strip().upper()
+            if intf and intf != obj.name.upper():
+                edges.append((obj.name, "SFPF", "FORM_INTERFACE", intf, "SFPI",
+                              "metadata", path.name))
+
+        if otype == "sfpi":
+            for tn in sorted({t.strip().upper() for t in find_all(text, "TYPENAME")
+                              if t.strip()}):
+                if tn != obj.name.upper():
+                    edges.append((obj.name, "SFPI", "SFPI_PARAM", tn, "", "metadata",
+                                  path.name))
+            # The interface's initialization code is ABAP stored in <FPCLINE>, one
+            # element per line, entity-escaped. An *.abap sweep never sees it, and it
+            # can hold the ONLY call to a program the index would otherwise call
+            # unreached: `PERFORM entry(zxx_hr_payslip_sub)` in a payslip interface.
+            code = "\n".join(find_all(text, "FPCLINE"))
+            if code.strip():
+                clean = strip_comments(code)
+                for t in PERFORM_EXT_RX.findall(clean) + PERFORM_PAREN_RX.findall(clean):
+                    edges.append((obj.name, "SFPI", "PERFORM_IN_PROG", t.upper(),
+                                  "PROG", "code", path.name))
+                for fm in CALL_FM_RX.findall(clean):
+                    fm = fm.upper()
+                    obj.fm_calls.add(fm)
+                    obj.std_calls.add(fm)
+                    if N.is_custom(fm, cfg.custom_prefixes):
+                        edges.append((obj.name, "SFPI", "CALL_FM", fm, "FUGR",
+                                      "code", path.name))
+                for t in SUBMIT_RX.findall(clean):
+                    if t.upper() not in SUBMIT_NOISE:
+                        edges.append((obj.name, "SFPI", "SUBMIT", t.upper(), "PROG",
+                                      "code", path.name))
+                if table_rx:
+                    obj.tables.update(t.upper() for t in table_rx.findall(clean))
 
         # Opaque types carry a padded compound key or a hash on disk; the name a
         # consultant would recognise is in the payload.
@@ -600,11 +868,7 @@ def run(cfg, verbose=True):
             inline = "\n".join(find_all(text, "SOURCE") + find_all(text, "CODE"))
             if inline and table_rx:
                 clean_inline = strip_comments(inline)
-                obj.tables.update(t.upper() for t in table_rx.findall(clean_inline))
-                for rx in WRITE_RX:
-                    for t in rx.findall(clean_inline):
-                        if t.upper() in cfg.all_std_tables:
-                            obj.tables_written.add(t.upper())
+                collect_sql(cfg, obj, clean_inline, table_rx)
                 obj.tags["INLINE_ABAP"] = "X"
 
         elif otype == "cmod":
@@ -667,7 +931,7 @@ def run(cfg, verbose=True):
                         continue
                     if tag == "FIELDNAME_ALL":
                         # Field NAMES, as opposed to the data elements they are typed
-                        # with. A retailer's 'ARTICLE' field typed with MATNR says what
+                        # with. An 'ARTICLE' field typed with MATNR says what
                         # the table is for where MATNR -- which every module uses --
                         # cannot. Read through this estate's own naming rules, never as
                         # a module name in itself.
@@ -777,15 +1041,15 @@ def run(cfg, verbose=True):
     # alias every custom FM call is a dangling edge, which is why function groups look
     # unreferenced.
     fm_edges = 0
-    for obj in objs.values():
-        for fm in obj.fm_calls:
+    for _key, obj in sorted(objs.items()):
+        for fm in sorted(obj.fm_calls):
             fugr = fm_to_fugr.get(fm)
             if fugr:
                 et = "WS_PUBLISHES_FUGR" if obj.otype == "WEBI" else "CALL_FM_FUGR"
                 edges.append((obj.name, obj.otype, et, fugr, "FUGR",
                               "metadata", f"FM={fm}"))
                 fm_edges += 1
-    for area, incs in fugr_includes.items():
+    for area, incs in sorted(fugr_includes.items()):
         for inc in incs:
             edges.append((area, "FUGR", "FUGR_INCLUDE", inc, "PROG", "metadata",
                           "fugr.xml <INCLUDES>"))
@@ -809,7 +1073,7 @@ def run(cfg, verbose=True):
                     if otype in ("SSFO", "FORM", "SSST", "SFPF")}
     form_edges = 0
     for (name, otype), obj in objs.items():
-        for fname in obj.forms & form_objects:
+        for fname in sorted(obj.forms & form_objects):
             edges.append((name, otype, "USES_FORM", fname, best_type(fname),
                           "code", "FORMNAME= literal"))
             form_edges += 1
@@ -823,7 +1087,7 @@ def run(cfg, verbose=True):
     # no real object costs nothing.
     lit_edges = 0
     for (name, otype), obj in objs.items():
-        for lit in obj.literals:
+        for lit in sorted(obj.literals):
             if lit == name or lit not in name_types:
                 continue
             edges.append((name, otype, "LITERAL_REF", lit, best_type(lit), "code",
@@ -841,7 +1105,8 @@ def run(cfg, verbose=True):
     for (name, otype) in list(objs):
         if otype != "SCVI":
             continue
-        for tv in tcvariants:
+        # Longest first: 'ZVAR1_A_0500' belongs to 'ZVAR1_A', not to 'ZVAR1'.
+        for tv in sorted(tcvariants, key=lambda v: (-len(v), v)):
             if name.startswith(tv + "_") and name != tv:
                 edges.append((name, "SCVI", "VARIANT_IN_TCVARIANT", tv, "STVI",
                               "metadata", "name prefix"))
@@ -869,10 +1134,12 @@ def run(cfg, verbose=True):
     sapl_edges = 0
     for i, e in enumerate(edges):
         tgt = (e[3] or "").upper()
+        ns = N.namespace_of(tgt)
+        bare = tgt[len(ns):]
         for lead in ("SAPL", "SAPM", "SAPF"):
-            if not tgt.startswith(lead) or len(tgt) <= len(lead):
+            if not bare.startswith(lead) or len(bare) <= len(lead):
                 continue
-            inner = tgt[len(lead):]
+            inner = ns + bare[len(lead):]
             if inner in name_types and N.is_custom(inner, cfg.custom_prefixes):
                 edges[i] = (e[0], e[1], e[2], inner, best_type(inner), e[5],
                             f"{e[6]} (via {tgt})")
@@ -910,7 +1177,7 @@ def run(cfg, verbose=True):
 
     ztab_edges = 0
     for (name, otype), obj in objs.items():
-        for tab in obj.ztables:
+        for tab in sorted(obj.ztables):
             if tab in name_types and (name_types[tab] & {"TABL", "VIEW", "TTYP"}):
                 edges.append((name, otype, "USES_TABLE", tab, "TABL", "code",
                               "custom table"))
@@ -918,12 +1185,15 @@ def run(cfg, verbose=True):
 
     oo_edges = collections.Counter()
     for (name, otype), obj in objs.items():
-        for kind, tgt in obj.oo_refs:
+        for kind, tgt in sorted(obj.oo_refs):
             if tgt == name or tgt not in name_types:
                 continue
             edges.append((name, otype, kind, tgt, best_type(tgt), "code",
                           "OO reference"))
             oo_edges[kind] += 1
+
+    # --- decide the ambiguous write forms, now that every file has been read ----------
+    resolve_ambiguous_writes(cfg, objs, edges)
 
     # --- write -------------------------------------------------------------------------
     sec = cfg.secondary_script
@@ -990,7 +1260,38 @@ def run(cfg, verbose=True):
         for (name, otype), o in sorted(objs.items()):
             w.writerow([name, otype, o.files, " | ".join(o.paths)])
 
+    # Function modules are not objects -- the object is the function group -- but
+    # they are not missing either. Listed so a call to one is never reported as a
+    # reference to code that was never exported.
+    with cfg.work("function_modules.tsv").open("w", encoding="utf-8",
+                                               newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["function_module", "function_group"])
+        w.writerows(sorted(fm_to_fugr.items()))
+
+    # Objects of a type the knowledge base does not list. Not in the index, and said so.
+    with cfg.work("unrecognised_objects.tsv").open("w", encoding="utf-8",
+                                                   newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(["object_name", "object_type", "files", "example_path"])
+        for (uname, utype), (n_files, example) in sorted(unknown.items()):
+            w.writerow([uname, utype, n_files, example])
+    unknown_by_type = collections.Counter(t for (_n, t) in unknown)
+
+    # Namespaced objects whose namespace is neither the site's own nor a known SAP one.
+    # They are treated as standard code, which is wrong if the namespace is the
+    # customer's -- so name them rather than let them quietly get no rows.
+    foreign_ns = collections.Counter()
+    for (oname, _t) in objs:
+        ons = N.namespace_of(oname)
+        if ons and ons not in cfg.custom_namespaces and ons not in cfg.sap_namespaces \
+                and not N.is_custom(oname, cfg.custom_prefixes):
+            foreign_ns[ons] += 1
+
     stats = {
+        "unrecognised_objects": len(unknown),
+        "unrecognised_by_type": dict(sorted(unknown_by_type.items())),
+        "undeclared_namespaces": dict(sorted(foreign_ns.items())),
         "files_seen": len(paths),
         "files_mirrored": mirrored,
         "files_unparsed": sum(unparsed.values()),
@@ -1005,10 +1306,21 @@ def run(cfg, verbose=True):
         "objects_writing_std_tables": sum(1 for o in objs.values() if o.tables_written),
         "oo_edges": dict(oo_edges),
     }
+    cfg.work("scan_stats.json").write_text(json.dumps(stats, indent=2, sort_keys=True),
+                                           encoding="utf-8")
     if verbose:
         print(f"\nobjects:        {len(objs)} ({len(name_types)} distinct names)")
         print(f"files parsed:   {len(paths) - stats['files_unparsed'] - mirrored}"
               f"  (unparsed {stats['files_unparsed']}, mirrored {mirrored})")
+        if unknown:
+            print(f"NOT INDEXED:    {len(unknown)} objects of types the knowledge base "
+                  "does not list ("
+                  + ", ".join(f"{t} {n}" for t, n in sorted(unknown_by_type.items()))
+                  + ") -- see unrecognised_objects.tsv; add the type under "
+                  "knowledge.object_types.known to bring it into the index")
+        for ons, n in sorted(foreign_ns.items()):
+            print(f"NAMESPACE {ons}: {n} objects treated as STANDARD code. If this is "
+                  f"the customer's own namespace, add it to naming.custom_namespaces")
         print(f"raw edges:      {len(edges)}")
         print(f"  FM -> FUGR aliases:      {fm_edges} "
               f"(from {len(fm_to_fugr)} FUNCNAME pairs)")
@@ -1050,6 +1362,8 @@ def run(cfg, verbose=True):
 _SM30 = re.compile(r"VIEWNAME\s*=\s*([A-Za-z0-9_/]+)", re.I)
 _VCL = re.compile(r"VCLDIR-VCLNAME\s*=\s*([A-Za-z0-9_/]+)", re.I)
 _REPORT = re.compile(r"D_SREPOVARI-REPORT(?:TYPE)?\s*=\s*([A-Za-z0-9_/]+)", re.I)
+_OO_CLASS = re.compile(r"(?<![A-Za-z0-9_])CLASS\s*=\s*([A-Za-z0-9_/]+)", re.I)
+_OO_PROGRAM = re.compile(r"\\PROGRAM\s*=\s*([A-Za-z0-9_/]+)", re.I)
 
 
 def decode_tstcp(param):
@@ -1067,6 +1381,19 @@ def decode_tstcp(param):
         return []
     p = param.strip()
     out = []
+    # An OO transaction has no <PGMNA> when it starts a method of a global class; the
+    # class is named in the parameter string, in one of two spellings:
+    #     \\CLASS=ZCL_APP\\METHOD=RUN                 (also \\PROGRAM=ZPROG\\CLASS=LCL_APP...)
+    #     /NOS_APPLICATION CLASS=ZCL_APP;METHOD=RUN;  (the OO transaction model)
+    # Without this the T-Code is labelled "no custom code" and its class "not called".
+    m = _OO_CLASS.search(p)
+    if m and (p.startswith("\\") or "OS_APPLICATION" in p.upper()):
+        prog = _OO_PROGRAM.search(p)
+        if prog:
+            out.append(("TCODE_PGM", prog.group(1).upper(), "PROG"))
+        else:
+            out.append(("TCODE_CLASS", m.group(1).upper(), "CLAS"))
+        return out
     if p.startswith("@@"):
         rest = p[2:].split()
         if rest:

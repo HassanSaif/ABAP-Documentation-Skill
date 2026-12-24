@@ -100,10 +100,9 @@ def run(cfg, verbose=True):
             if tgt.upper().startswith(cfg.std_name_ignore) \
                     or cfg.is_generated_name(tgt):
                 continue          # known, and known to carry no business meaning
-            # Every rule that can settle a bare name, not just the four that were here
-            # first: R12 resolved MP200000 while the worklist still asked a human to
-            # research it, which is the sort of thing that trains people to skip the
-            # report.
+            # Every rule that can settle a bare name, not a subset: if R12 resolves
+            # MP200000 while the worklist still asks a human to research it, people
+            # learn to skip the report.
             if (R.wrapper_hits(cfg, tgt) or R.badi_hits(cfg, tgt)
                     or R.std_anchor_hits(cfg, tgt) or R.name_tokens(cfg, tgt)
                     or R.exit_include_hits(cfg, tgt)

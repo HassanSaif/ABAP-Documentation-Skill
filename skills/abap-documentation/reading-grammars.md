@@ -18,8 +18,28 @@ you which grammar applies:
 | T-Code | `*.tran.xml` | Transaction type + target (program / T-Code / class.method) |
 | OData service | `*.iwsv.xml` + SICF node | Classic SEGW vs RAP (RAP has service binding `*.srvb.xml` instead) |
 | SICF node | `*.sicf.xml` | Handler class list (`<ICFHANDLER>`) — the handler IS the entry point |
-| Enhancement | `*.enho.xml` | Target spot (`ENH_BADI` / `ENH_HOOK` / `TGTNAME`) |
-| RFC API | `*.fugr.<fm>.abap` with `REMOTE-ENABLED` | The FM signature is the contract |
+| Enhancement | `*.enho.xml` | `<TOOL>` (source-code plug-in / BAdI / class enhancement) and its target (`ORG_MAIN_NAME`, or `SPOT_NAME` + `BADI_NAME`) |
+| RFC API | `*.fugr.xml` — `<REMOTE_CALL>` on the function's row (`is_rfc` in `fugr_fm.tsv`); the FM source does not carry the flag | The FM signature is the contract |
+
+### Dispatch table — entry point → grammar → first file to open
+
+| Entry point | Grammar | First file to open |
+|---|---|---|
+| T-Code (report txn) | Classic 1a: program → event blocks in runtime order → includes/FMs/classes, recurse | `*.tran.xml` (confirms flavor), then the program |
+| T-Code (dialog txn) | Classic 1b: module pool + **dynpro PBO/PAI flow logic** | `*.tran.xml`, then flow logic + module includes |
+| T-Code (parameter txn) | Classic 1c: the real object is the maintenance view/table + TMG events — no program chase | `*.tran.xml` |
+| T-Code (variant txn) | Classic 1d: THIN doc pointing at target T-Code | `*.tran.xml` |
+| T-Code (OO txn) | Classic 1e: straight to class.method | `*.tran.xml`, then the class |
+| SEGW OData | Grammar 2: read **backwards from DPC_EXT redefinitions**; generated base classes are noise | `*.sicf.xml` → `*.iwsv.xml` → DPC_EXT |
+| RAP service | Grammar 3: binding → definition → projection CDS → **BDEF (the write surface)** → local handler classes (`lhc_*`/`lsc_*`) or `ZBP_*` | `*.srvb.xml` |
+| RAP behaviour | Read the `.bdef.asbdef` **first** — `create`/`update`/`delete`, `managed` vs `unmanaged`, `authorization master`. `unmanaged` means custom ABAP implements the writes, which is where the defects are | `*.bdef.asbdef` |
+| CDS view | Grammar 4: annotations first, then view stack down to tables | `*.ddls.asddls` |
+| Enhancement | Grammar 5: target spot's context BEFORE the impl code | `*.enho.xml` |
+| Load-bearing class | Grammar 6: public interface → constructor → methods in dependency order | `*.clas.abap` |
+
+For a T-Code, `tran.tsv` already carries the flavor: `target_kind` = `program` (1a/1b — the program's
+`SUBC` tells report from module pool), `maintenance-view` / `view-cluster` / `query` / `parameter` (1c),
+`variant` (1d), `oo` (1e).
 
 ---
 
@@ -70,24 +90,23 @@ reading order is:
    class and belongs in §7; `TVIMF` (EVENT + FORMNAME) lists the TMG events that are
    actually wired and belongs in §4.
 4. The generated maintenance function group. Read the wired event routines — and
-   **enumerate the whole group**, because hand-written function modules are commonly
-   parked in it. Those are reached by RFC or BAdI, never by the dialog.
+   **enumerate the whole group** (hand-written function modules are commonly parked in it).
 5. Who *reads* the maintained table at runtime (`grep -ril <table>`) — a config table
    means nothing without its consumers, and that list is the real §1.
 
-Two things not to write: `SHOW=X` is a default mode, not an access control; and a form
-routine is neither live nor dead until you have checked *both* the `TVIMF` wiring and a
-`PERFORM <form>` grep.
+Before writing §4 and §7, read `references/sicf-transactions-maintenance.md`: what each `<PARAM>`
+form means, why `SHOW=X` is not an access control, and the two-way liveness rule for maintenance
+routines.
 
 ### 1d. Variant transaction
 ```
-T-Code → target T-Code + variant → document as a THIN doc pointing at the
+T-Code (`<PARAM>` = `@@<TCODE> <variant>`) → target T-Code + variant → document as a THIN doc pointing at the
 target T-Code's doc, listing what the variant pre-fills/hides and why.
 ```
 
 ### 1e. OO transaction
 ```
-T-Code → class.method directly (no program)
+T-Code → class.method directly (no program; `<PARAM>` names the class and the method)
        → read the method, then the class constructor + attributes it relies on
        → recurse into called methods / FMs
 ```
@@ -141,8 +160,8 @@ Service binding (*.srvb.xml — OData V2/V4, UI/API)
 ```
 Also read the **projection behavior definition** (`use create` / `use action` —
 the service's real write surface), the **metadata extensions** (`.ddlx`) and any
-**access controls** (`.dcls`). One service definition with all its bindings is
-one application and one document — see *RAP applications* in `SKILL.md`.
+**access controls** (`.dcls`). Layers, the unit of one document and the enumeration
+order: `references/rap-applications.md`.
 
 **The #1 RAP reading mistake:** opening the global behavior-implementation
 class, seeing an empty public section, and concluding "no logic". The logic

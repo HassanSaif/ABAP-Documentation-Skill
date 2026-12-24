@@ -32,6 +32,7 @@ Outputs
 import collections
 import csv
 
+from . import names as N
 from . import rules as R
 
 csv.field_size_limit(10_000_000)
@@ -43,7 +44,27 @@ def matrix_columns(cfg):
              "member_types", "loc_total", "inbound_refs"]
             + cfg.all_modules
             + ["CROSS", "UNCLASSIFIED", "module_count", "primary_module", "confidence",
-               "rules_fired", "evidence", "proposed_modules", "notes", "members"])
+               "rules_fired", "evidence", "proposed_modules", "notes",
+               "ruled_out_named", "members"])
+
+
+_KEEP_NOTES = ("cross-module:", "evidence also named", "proposed:", "deep-content:",
+               "package ", "third-party package")
+
+
+def notes_for_cell(notes):
+    """The notes a row shows: every decision note, then at most three of the rest.
+
+    Showing just the first three notes in fire order would cut the ones that matter
+    most (ruled-out, cross-module, proposed), because they are appended LAST -- a unit
+    with three shared-infrastructure members would lose exactly the sentence that
+    explains why it has no tick."""
+    keep = [n for n in notes if n.startswith(_KEEP_NOTES)]
+    rest = [n for n in notes if not n.startswith(_KEEP_NOTES)]
+    out = keep + rest[:3]
+    if len(rest) > 3:
+        out.append(f"+{len(rest) - 3} more shared-infra/other notes")
+    return out
 
 
 def _pick(name, by_name):
@@ -75,10 +96,20 @@ def run(cfg, verbose=True):
                 fanin[name] = int(n)
 
     anchors = collections.defaultdict(list)
+    # The DATA an object reads or fills, used only by R7C corroboration: a CDS view's
+    # FROM / association sources (BKPF/BSEG, I_JOURNALENTRYITEM), the custom tables a
+    # program SELECTs from or writes (USES_TABLE), and the structures an Adobe form
+    # interface is typed with (SFPI_PARAM). NOT CDS_EXTENDS: an extension's module
+    # usually comes FROM that edge (R3 anchor), and counting it again as corroboration
+    # would be one source agreeing with itself.
+    cds_reads = collections.defaultdict(set)
     with cfg.work("edges.csv").open(encoding="utf-8", newline="") as fh:
         for row in csv.DictReader(fh):
             if row["edge_type"] in cfg.anchor_edges:
                 anchors[row["source_object"]].append(row["target_object"])
+            if row["edge_type"] in ("CDS_FROM", "CDS_ASSOCIATED", "USES_TABLE",
+                                    "SFPI_PARAM"):
+                cds_reads[row["source_object"]].add(row["target_object"].upper())
 
     units = {}
     with cfg.work("units.tsv").open(encoding="utf-8", newline="") as fh:
@@ -103,7 +134,7 @@ def run(cfg, verbose=True):
     for uid in sorted(units):
         u = units[uid]
         att, notes = attribute(cfg, u, signals, by_name, packages, fanin, anchors,
-                               marginal)
+                               marginal, cds_reads)
         for mod in att.modules:
             long_rows.append([uid, u["root_object"], mod, att.best[mod],
                               ";".join(r for r in att.rules
@@ -142,7 +173,11 @@ def run(cfg, verbose=True):
             "evidence": "; ".join(att.evidence),
             "proposed_modules": "; ".join(f"{m}({v[0][:4]})"
                                           for m, v in sorted(att.proposed.items())),
-            "notes": "; ".join(notes[:3]),
+            "notes": "; ".join(notes_for_cell(notes)),
+            # Structured, never truncated: the modules the evidence named that the
+            # config rules out. The gate "a ruled-out module never silences a unit"
+            # reads THIS, not the prose in the notes cell.
+            "ruled_out_named": ",".join(sorted(att.suppressed)),
             "members": "; ".join(m["name"] for m in
                                  sorted(u["members"],
                                         key=lambda x: (x["hop"], x["name"]))),
@@ -152,6 +187,12 @@ def run(cfg, verbose=True):
         row["description_secondary"] = sig.get("text_secondary", "")
         row["loc_total"] = sum(int((_pick(m["name"], by_name) or {}).get("loc") or 0)
                                for m in u["members"]) + int(sig.get("loc") or 0)
+        # A T-Code named like its program (TRAN ZXX_HR_ABSENCE_UPLOAD -> PROG ZXX_HR_ABSENCE_UPLOAD) is one
+        # node, so the program is never a member and its lines would not be counted (0 LOC).
+        if u["root_type"] == "TRAN":
+            pg = (sig.get("pgmna") or "").upper()
+            if pg == u["root_object"].upper():
+                row["loc_total"] += int((signals.get((pg, "PROG")) or {}).get("loc") or 0)
         for mod in cfg.all_modules:
             row[mod] = "X" if mod in att.best else ""
         matrix_rows.append(row)
@@ -185,12 +226,23 @@ def _mutes_evidence(cfg, member):
     return member["edge_type"] in cfg.evidence_mute_edges
 
 
-def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
+def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal,
+              cds_reads=None):
     att = R.Attribution(cfg)
     notes = []
     root, rtype = u["root_object"], u["root_type"]
     root_sig = signals.get((root, rtype), {}) or (_pick(root, by_name) or {})
-    members = u["members"]
+    members = list(u["members"])
+    # A T-Code named like its program is ONE node in the graph, so the program is never a
+    # member and its evidence (tables written, FMs called) would never reach the unit --
+    # an upload program writing PA2001 via HR_INFOTYPE_OPERATION would come out LOW. Add
+    # the program as a hop-1 pseudo-member carrying its own signal row.
+    if rtype == "TRAN":
+        pg = (root_sig.get("pgmna") or "").upper()
+        prog_sig = signals.get((root, "PROG"))
+        if pg == root.upper() and prog_sig:
+            members.insert(0, {"name": root, "type": "PROG", "hop": 1, "parent": root,
+                               "edge_type": "TCODE_PGM", "sig": prog_sig})
     entry = u["entry_program"]
     tick_hop = cfg.tuning["tick_max_hop"]
     pkg_hop = cfg.tuning["pkg_max_hop"]
@@ -241,11 +293,19 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
     # A HOOK_IMPL on a standard program is not a BAdI spot and so reaches none of the
     # table above, but it is just as authoritative about the module: an enhancement of
     # SAPLWPUE is POS-interface code whatever it calls itself.
+    # The wrapper table is consulted too, as residual.py and unresolved.py do: without
+    # it, adding FEB00001 (electronic bank statement) to std_name_wrappers takes the
+    # name off the research worklist -- unresolved.py counts it resolved -- while the
+    # CMOD project hanging off it stays UNCLASSIFIED.
     if not att.best:
         for a in cands:
-            hits = R.std_anchor_hits(cfg, a)
+            hits = []
+            for part in str(a).split("|"):
+                hits = R.std_anchor_hits(cfg, part) or R.wrapper_hits(cfg, part)
+                if hits:
+                    break
             if hits:
-                att.add_many(hits, R.STRONG, "R3")
+                att.add_many(hits, R.STRONG, "R3", owner_first=True)
                 break
     marginal["R3"] += len(set(att.best) - before)
 
@@ -269,7 +329,7 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
     for m in [{"name": root, "hop": 0, "edge_type": ""}] + members:
         if m["hop"] > tick_hop or cfg.is_infrastructure(m["name"], fanin[m["name"]]):
             continue
-        sig = _pick(m["name"], by_name)
+        sig = m.get("sig") or _pick(m["name"], by_name)
         if not sig:
             continue
         written = [t for t in (sig.get("std_tables_written") or "").split("|") if t]
@@ -282,8 +342,8 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
 
     # --- R12/R13/R14/R15 SAP's own naming families -------------------------------------
     # Four families where SAP, not the customer, chose the name -- so the name is a
-    # fact, not a convention. All four were added because they were the ONLY thing that
-    # could speak for a whole class of object:
+    # fact, not a convention. Each of the four is the ONLY thing that can speak for a
+    # whole class of object:
     #
     #   R12 infotype        a custom HR infotype generates ten-plus DDIC objects
     #                       (P9000/PA9000/PS9000/MP900010) with no module token in any
@@ -311,7 +371,7 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
     for m in [{"name": root, "hop": 0, "edge_type": ""}] + members:
         if m["hop"] > tick_hop or cfg.is_infrastructure(m["name"], fanin[m["name"]]):
             continue
-        sig = _pick(m["name"], by_name)
+        sig = m.get("sig") or _pick(m["name"], by_name)
         if sig:
             idoc_refs.update(t for t in (sig.get("idoc_refs") or "").split("|") if t)
     hits = R.idoc_hits(cfg, root, rtype, root_sig.get("text_primary", ""), idoc_refs,
@@ -337,15 +397,15 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
                     f"member-name:{m['name']}(h{m['hop']})")
     marginal["R5"] += len(set(att.best) - before)
 
-    # The estate's own table names are name evidence about whatever uses them. Four
-    # programs whose TRDIR title was copy-pasted ("Asset Master Data") touch exactly one
-    # table, ZXX_WF_PR_CH1 -- the price-change workflow table -- and nothing was reading it.
+    # The estate's own table names are name evidence about whatever uses them. Programs
+    # whose TRDIR title was copy-pasted ("Asset Master Data") can touch exactly one table
+    # -- a custom workflow table -- and without this nothing reads its name.
     before = set(att.best)
     ztabs = set()
     for m in [{"name": root, "hop": 0, "edge_type": ""}] + members:
         if m["hop"] > 1 or cfg.is_infrastructure(m["name"], fanin[m["name"]]):
             continue
-        sig = _pick(m["name"], by_name)
+        sig = m.get("sig") or _pick(m["name"], by_name)
         if sig:
             ztabs.update(t for t in (sig.get("custom_tables") or "").split("|") if t)
     for tab in sorted(ztabs):
@@ -379,12 +439,12 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
         hits = R.wrapper_hits(cfg, entry)
         if hits:
             att.add_many([(m, f"{ev} (resolved entry)") for m, ev in hits],
-                         R.AUTHORITATIVE, "R9")
+                         R.AUTHORITATIVE, "R9", owner_first=True)
     if not att.best or "R9" not in att.rules:
         for cand in [root] + [m["name"] for m in members if m["hop"] <= 1]:
             hits = R.wrapper_hits(cfg, cand)
             if hits:
-                att.add_many(hits, R.STRONG, "R9")
+                att.add_many(hits, R.STRONG, "R9", owner_first=True)
                 break
     marginal["R9"] += len(set(att.best) - before)
 
@@ -398,7 +458,7 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
             att.add(cfg.integration_bucket, R.STRONG, "R11",
                     f"external endpoint:{rtype}")
         for m in [{"name": root, "hop": 0}] + [x for x in members if x["hop"] <= 1]:
-            sig = _pick(m["name"], by_name)
+            sig = m.get("sig") or _pick(m["name"], by_name)
             if not sig:
                 continue
             if (sig.get("rfc_fms") or "").strip():
@@ -432,7 +492,7 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
     for m in [{"name": root, "hop": 0, "edge_type": ""}] + members:
         if m["hop"] > 1 or cfg.is_infrastructure(m["name"], fanin[m["name"]]):
             continue
-        sig = _pick(m["name"], by_name)
+        sig = m.get("sig") or _pick(m["name"], by_name)
         if sig:
             elements.update(e for e in (sig.get("data_elements") or "").split("|")
                             if e)
@@ -449,7 +509,7 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
         if m["hop"] > tick_hop or _mutes_evidence(cfg, m) \
                 or cfg.is_infrastructure(m["name"], fanin[m["name"]]):
             continue
-        sig = _pick(m["name"], by_name)
+        sig = m.get("sig") or _pick(m["name"], by_name)
         if not sig:
             continue
         tables.update(t for t in (sig.get("std_tables") or "").split("|") if t)
@@ -513,6 +573,61 @@ def attribute(cfg, u, signals, by_name, packages, fanin, anchors, marginal):
     r7_apply(tbl_mods, "tables", tables)
     r7_apply(call_mods, "std-calls", calls)
     marginal["R7"] += len(set(att.best) - before)
+
+    # --- R7C corroboration: an independent rule AND the code's own data agree ----------
+    # A table read alone is weak evidence and stays under the floor. But when a module
+    # already named by a rule that does NOT look at data (name, family, anchor, entry --
+    # anything recorded at STRONG before content ran) is ALSO what the code reads,
+    # writes or types its structures with, two independent sources say the same thing.
+    # That is what a consultant means by "the code proves it", and it is what the
+    # content-vs-name gate measures; the switch is per estate, next to that number.
+    # Three kinds of "the code touches this data", all independent of the object's name:
+    #   tables      a standard table SELECTed/written (std_tables)
+    #   API calls   a standard FM/BAPI resolving to the module -- HR_INFOTYPE_OPERATION
+    #               writes PA* and BAPI_ACC_DOCUMENT_POST writes BKPF/BSEG through the
+    #               API, which is how well-written ABAP touches another module's data
+    #   CDS reads   the tables and standard views a CDS view selects from or extends
+    # plus the standard data elements the unit's own structures are typed with.
+    if cfg.tuning.get("content_corroboration"):
+        content = {}
+        for t in tables:
+            m_ = cfg.table_to_module.get(t)
+            if m_:
+                content.setdefault(m_, []).append(t)
+        for c in calls:
+            m_ = R.std_call_module(cfg, c)
+            if m_:
+                content.setdefault(m_, []).append(c)
+        for src in [root] + [m["name"] for m in members if m["hop"] <= tick_hop]:
+            for tgt in sorted((cds_reads or {}).get(src, ())):
+                m_ = cfg.table_to_module.get(tgt)
+                if not m_ and not N.is_custom(tgt, cfg.custom_prefixes):
+                    hits = R.wrapper_hits(cfg, tgt)
+                    m_ = hits[0][0] if hits else None
+                if m_:
+                    content.setdefault(m_, []).append(f"reads:{tgt}")
+                    continue
+                # A CUSTOM table or structure: what it holds is told by the standard
+                # data elements its fields are typed with (PERNR_D, TRFST, BUKRS...).
+                # A table type is followed once to its row structure.
+                sig_t = _pick(tgt, by_name)
+                if not sig_t:
+                    continue
+                des = {e for e in (sig_t.get("data_elements") or "").split("|") if e}
+                for e in sorted(des):
+                    row_sig = _pick(e, by_name)
+                    if row_sig:
+                        des |= {x for x in (row_sig.get("data_elements") or "")
+                                .split("|") if x}
+                for m_, ev_ in R.data_element_hits(cfg, des):
+                    content.setdefault(m_, []).append(f"{tgt}:{ev_}")
+        for m_, ev_ in R.data_element_hits(cfg, elements):
+            content.setdefault(m_, []).append(ev_)
+        for m_ in sorted(content):
+            if m_ in supported and att.best.get(m_) == R.STRONG:
+                att.add(m_, R.AUTHORITATIVE, "R7C",
+                        "corroborated by code data: "
+                        + ",".join(sorted(set(content[m_]))[:5]))
 
     # --- R8 tie-breakers, only when still empty ----------------------------------------
     before = set(att.best)
@@ -593,7 +708,8 @@ def report(cfg, rows, rule_hits, marginal, proposed, suppressed, verbose=True):
         if c:
             print(f"  {mod:<14} {c:>5}  ({100 * c / n:.1f}%)")
     print("\nrule participation / marginal new ticks:")
-    for r in ("R1", "R2", "R3", "R4", "R10", "R5", "R6", "R9", "R11", "R7D", "R7", "R8"):
+    for r in ("R1", "R2", "R3", "R4", "R10", "R12", "R13", "R14", "R15", "R5", "R6",
+              "R9", "R11", "R18", "R7D", "R7", "R7C", "R8s", "R8"):
         print(f"  {r}  fired on {rule_hits[r]:>5} units, "
               f"added {marginal[r]:>5} module ticks no earlier rule had")
     if proposed:

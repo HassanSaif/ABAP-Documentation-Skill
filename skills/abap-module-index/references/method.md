@@ -10,9 +10,9 @@ root is a member, so orphan roots can only be claimed after the primary sweep.
 
 | Class | Types | Notes |
 |---|---|---|
-| primary | TRAN, IWSG/IWSV/IWPR, SICF, ENHO, SXCI, CMOD, DDLS, DDLX, SRVB, SRVD, WEBI, WDYN, SPRX | the things a user or a system can actually enter through |
+| primary | TRAN, IWSG/IWSV/IWPR, SICF, ENHO, SXCI, CMOD, DDLS, DDLX, SRVB, SRVD, WEBI, WDYN, SPRX, AQQU, DIAL | the things a user or a system can actually enter through (`object_types.root_types`) |
 | fallback | PROG, CLAS, FUGR, INTF reachable from nothing | real code with no entry point — itself a finding, not a gap |
-| extra | SSFO, FORM, SFPF, SFPI, XSLT, SCVI, STVI | no inbound edge in any static export; they would vanish |
+| extra | SSFO, FORM, SFPF, SFPI, XSLT, SCVI, STVI, DDLX, AQSG | no inbound edge in any static export; they would vanish (`object_types.unreferenced_deliverables`) |
 | demoted | DDIC, config, includes, generated twins | never earn a row; attributed through their consumer |
 
 Four root decisions carry real judgment, and all four are deliberate:
@@ -26,6 +26,13 @@ Four root decisions carry real judgment, and all four are deliberate:
   custom code. Saying so is far more useful than a row that looks like missing data.
 - **`SUBC=I` includes never earn a row.** An include is part of its program.
 
+A T-Code enters through `<PGMNA>`, through its decoded `<TSTCP>` parameter string, or —
+an **OO transaction** — through the class named there (`\CLASS=ZCL_APP\METHOD=RUN`, or
+`/NOS_APPLICATION CLASS=ZCL_APP;METHOD=RUN;`); the class is folded in like a program.
+Names are compared in their object form: the file `#acme#cl_order.clas.abap` is
+`/ACME/CL_ORDER`, and whether that is custom code is decided by
+`naming.custom_namespaces`.
+
 ### The reconciliation identity
 
 ```
@@ -36,7 +43,15 @@ Asserted at the end of the `units` step; a mismatch aborts the run. Closures als
 names that do **not** exist in the tree — code referencing packages that were never
 exported. Those are dangling references, not members: they are written to
 `dangling_refs.tsv` and excluded from the identity, or it overshoots by exactly that
-count.
+count. A function module is not an object either (its function group is), but it is
+not missing: a called FM that a function group in the tree defines is typed `FUNC` in
+the member list and never counted as dangling.
+
+Two things the identity does **not** cover, each with its own gate so it cannot pass
+unnoticed: it counts distinct object *names* of the types the knowledge base lists, so
+a file of an unlisted type is outside it (gate *every object file is of a type the
+index models*, sheet `Not Indexed`); and a unit a reviewer removes with an `EXCLUDE`
+override stays inside it, as excluded by decision.
 
 ## 2. The rule ladder
 
@@ -47,7 +62,7 @@ Rules are additive; all of them contribute. The highest authority reached per
 |---|---|---|---|
 | R1 | home package | AUTHORITATIVE | HIGH |
 | R2 | resolved entry program name | AUTHORITATIVE | HIGH |
-| R3 | enhancement anchor (the standard object being enhanced) | AUTHORITATIVE | HIGH |
+| R3 | enhancement anchor (the standard object being enhanced) | AUTHORITATIVE for a known spot or exit; STRONG when the enhanced program or function group is resolved by name | HIGH / MEDIUM |
 | R4 | classic SMOD exit include name | AUTHORITATIVE | HIGH |
 | R10 | **content: standard tables the code WRITES** | AUTHORITATIVE | HIGH |
 | R5 | name tokens | STRONG | MEDIUM |
@@ -61,11 +76,12 @@ Rules are additive; all of them contribute. The highest authority reached per
 | R18 | standard data elements a structure's fields are typed with | INFERRED | LOW |
 | R8 | tie-breakers (application area, description keywords) | WEAK | LOW |
 
-Three more exist only in the residual pass, where the subject is a lone object rather
-than a unit (see §2b):
+Three more exist only in the residual pass and on the Objects sheet, where the subject
+is a lone object rather than a unit (see §2b):
 
 | Rule | Signal | Authority | Confidence |
 |---|---|---|---|
+| R0 | from its unit: the object is the root or a folded member of a unit | the unit's own, per module; a member is capped at STRONG | the unit's / at most MEDIUM |
 | R16 | there is nothing here: a stub, a formatting asset, an unreferenced DDIC leaf | INFERRED | LOW |
 | R17 | inherited from what uses this object, or from what defines it | STRONG if one donor agrees, else INFERRED | MEDIUM / LOW |
 
@@ -119,8 +135,24 @@ handful of units at HIGH confidence, it validates the naming rules everywhere el
 the cross-check below), and a direct write to a standard SAP table is a governance
 finding in its own right.
 
-The write patterns match internal tables too (`INSERT lt_items`), so the result is
-intersected with the known standard-table set. That intersection *is* the filter.
+**What counts as a write.** The patterns match internal tables too (`INSERT
+lt_items`), so the result is intersected with the known standard-table set — and that
+is not enough, because an internal table or work area can be *named* after a standard
+table (`DATA vbak TYPE STANDARD TABLE OF vbak ... DELETE vbak WHERE ...`). So the
+statement forms are split by whether ABAP itself can tell them apart:
+
+| Form | Counted as a write |
+|---|---|
+| `INSERT INTO t`, `INSERT t FROM ...`, `UPDATE t ...`, `DELETE FROM t` | always — Open SQL only |
+| `MODIFY t ...`, `DELETE t ...`, `INSERT t.` | only when `t` is not declared as data in the object or the includes compiled with it — or when a `TABLES t` statement makes the short form the classic write from the work area |
+
+**What `tables:` means (R7, R7D, R7C, the cross-check).** Every discriminating standard
+table the code *references*: selected from, joined, written, or used to type its data
+(`DATA ls TYPE vbak`, `vbak-vbeln`). It is a data-model signal — which module's
+documents this code is built around — and not a claim that the database is read. The
+read ranking above, the R7D table-count tiers and the content/name agreement are all
+measured with this meaning, so it must not be narrowed without measuring again; the
+strict test above applies to *writes* only.
 
 **R7D -- deep content.** The authority floor stops R7 inventing modules, because a
 single table read is nearly worthless. But read evidence scales: accuracy climbs with
@@ -184,8 +216,18 @@ is the same kind of evidence: what data the code touches, not what the code is c
 At STRONG it starts naming modules on its own — a production-cost report grouping by
 `MATKL` becomes an MM owner on the strength of a single field type.
 
+**R9 — standard-name wrappers.** A custom name is matched segment by segment, so a
+segment that starts like a transaction code must have the shape of one (two digits
+after the letters, or a one-digit code shape such as `ME2N`, `FBL1N`, `KSB1`); `F4`,
+`MD5`, `CO2`, `IP4` are words, not transactions. A resolved standard name is taken as
+it is. Details and the stop list: `configuration.md`.
+
 **R7 — closure fingerprint.** Discriminating standard tables and standard call targets
-anywhere in the unit. Two exclusion lists do the real work: near-universal tables
+anywhere in the unit. A call target with no underscore is transaction- or
+program-shaped (`FBV2`, `ME21N`, `MIGO`) and is matched by prefix. One with an
+underscore is function-module-shaped, and there a two-letter prefix (`ME`, `VA`, `KE`)
+names a module only when a digit or a separator follows it — `ME_READ_HISTORY`, never
+`MESSAGE_TEXT_BUILD`. Two exclusion lists do the real work: near-universal tables
 (material, customer, company code) carry no signal and would tick one module on
 everything; table-maintenance framework calls (`LSVIM*` and friends) would misclassify
 the function group of every maintained table.
@@ -212,7 +254,8 @@ Plant Maintenance:
   PM gives them.
 
 So PM is the owner and MM the stakeholder, and `std_name_wrappers` records that by
-listing PM first. Reading it the other way round — MM as owner because the data is
+listing PM first: for `primary_module`, the first module of a multi-module wrapper
+entry wins a tie at equal authority, ahead of the count of rules. Reading it the other way round — MM as owner because the data is
 material master — loses the reason the transaction exists.
 
 The same test settles the rest of the family: a POS interface exit that posts a goods
@@ -380,7 +423,9 @@ it will flatter the index.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| UNCLASSIFIED above a few percent | packages unmapped, or no package source at all | map them; check `packages_without_module_mapping` in the stats |
+| UNCLASSIFIED above a few percent | packages unmapped or still at `null`, or no package source at all | decide them; check `packages_without_module_mapping` and `packages_undecided` in the stats |
+| Namespaced objects have no rows, or the scan prints `NAMESPACE /X/ ... treated as STANDARD` | the customer's namespace is not in `naming.custom_namespaces` | add it and run the whole pipeline |
+| The scan prints `NOT INDEXED: n objects of types ...` | object types the knowledge base does not list | add them under `knowledge.object_types.known` (and to `root_types` or `demote` as fits) in the site config |
 | One module over ~35% of rows | a look-alike segment is not blacklisted, or a package maps to too many modules | blacklist the token; narrow the package map |
 | Multi-module above the band | brakes disabled, or a family rule that is too broad | check `tuning`; tighten the family pattern |
 | Confidence mostly MEDIUM/LOW | rule R1 is not firing — no package source | supply zips or an object→package CSV |

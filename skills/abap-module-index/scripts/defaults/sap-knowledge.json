@@ -59,9 +59,7 @@
       "SLS": "SD",
       "BIL": "SD",
       "PROD": "PP",
-      "MRP": "PP",
-      "MNT": "PM",
-      "MAINT": "PM"
+      "MRP": "PP"
     },
     "segment_blacklist": [
       "CL",
@@ -291,7 +289,7 @@
       "T777D",
       "T591A"
     ],
-    "X_TECH": [
+    "@TECHNICAL": [
       "TBTCO",
       "TBTCP",
       "TBTCS",
@@ -366,7 +364,40 @@
     "USR01",
     "USR02"
   ],
+  "_comment_std_call_prefixes": [
+    "Two-letter entries are TRANSACTION-CODE prefixes (VA01, ME21N, KS01). A target with",
+    "no underscore is transaction- or program-shaped (FBV2, MIGO, RM07MLBD) and is matched",
+    "by prefix. A target WITH an underscore is function-module-shaped, and there a",
+    "two-letter prefix also matches ordinary words -- 'ME' matches MESSAGE_TEXT_BUILD and",
+    "would tick MM on a program that only builds a message -- so it needs a digit, '_', '-' or",
+    "'.' as the next character. std_call_prefixes_any_suffix: name roots that mean the",
+    "module whatever follows. std_call_prefixes_code_only: prefixes that are never a",
+    "function-module root, so only the digit form counts ('IP_' is internet protocol).",
+    "Enhancement anchors and function-group clones are standard SAP names, not words, and",
+    "are matched by prefix alone."
+  ],
+  "std_call_prefixes_code_only": ["IP"],
+  "std_call_prefixes_any_suffix": ["HR"],
+  "_comment_std_name_wrapper_stop": [
+    "Name segments that have the SHAPE of a transaction code and are not one. The shape",
+    "test in rules.wrapper_hits already drops one-digit segments (F4, F1, MD5, CO2, IP4,",
+    "PA1); list here what it cannot tell apart. Site additions go in the site config",
+    "under knowledge.std_name_wrapper_stop."
+  ],
+  "std_name_wrapper_stop": ["CO2E"],
+  "_comment_sap_namespaces": [
+    "Namespaces that belong to SAP. Objects in any OTHER namespace found in a repository",
+    "are reported by the scan until the site lists the namespace under",
+    "naming.custom_namespaces (its own code) or here via knowledge.sap_namespaces."
+  ],
+  "sap_namespaces": ["/IWFND/", "/IWBEP/", "/IWCOR/", "/IWPGW/", "/IWWRK/", "/IWNGW/",
+                     "/UI5/", "/UI2/", "/UIF/", "/BOBF/", "/SAPAPO/", "/SCMB/", "/SCWM/",
+                     "/SCDL/", "/SPE/", "/BIC/", "/BI0/", "/BA1/", "/1BEA/", "/AIF/",
+                     "/SAPSLL/", "/SAPTRX/", "/CPD/", "/PLMB/", "/ISDFPS/", "/DSD/",
+                     "/NFM/", "/SAPCND/", "/SAPSRM/", "/SDF/", "/SOMO/", "/GC1/"],
   "std_call_prefixes": [
+    ["MIGO", "MM"], ["MIRO", "MM"], ["MMBE", "MM"], ["FBL", "FI"], ["KSB", "CO"],
+    ["KOB", "CO"], ["CKML", "CO"], ["MRM_", "MM"],
     [
       "VA",
       "SD"
@@ -831,9 +862,17 @@
   "_comment_std_call_ignore": [
     "Framework plumbing. LSVIM* is the single most-called standard target in a typical",
     "estate (SM30 table maintenance); left in, it misclassifies the function group of",
-    "every maintained table."
+    "every maintained table.",
+    "IWBEP/ IWFND/ IWCOR/: the Gateway framework. Read without its leading slash,",
+    "'/IWBEP/CX_MGW_...' is 'IWBEP...', which matches the PM call prefix 'IW' (IW31, IW21) --",
+    "an HR leave-request OData entity would tick Plant Maintenance. Do NOT add /IWPGW/ or /IWWRK/",
+    "here -- they are legitimate ENHANCEMENT ANCHORS (std_name_wrappers -> @TECHNICAL), and",
+    "the validator fails any unit whose evidence contains an entry of this list."
   ],
   "std_call_ignore": [
+    "IWBEP/",
+    "IWFND/",
+    "IWCOR/",
     "LSVIM",
     "SAPLSVIM",
     "SAPLMCS",
@@ -1454,7 +1493,10 @@
       "USAGE DECISION"
     ],
     "PM": [
-      "MAINTENANCE",
+      "PLANT MAINTENANCE",
+      "MAINTENANCE ORDER",
+      "MAINTENANCE PLAN",
+      "MAINTENANCE NOTIFICATION",
       "EQUIPMENT",
       "FUNCTIONAL LOCATION",
       "BREAKDOWN",
@@ -1476,8 +1518,8 @@
   },
   "_comment_third_party": [
     "Open-source ABAP that ships inside customer packages. It is not custom business",
-    "code and must never occupy rows in the deliverable: abap2xlsx alone is ~330",
-    "objects and puts 78 UNCLASSIFIED ZCL_EXCEL* classes on sheet 1."
+    "code and must never occupy rows in the deliverable: abap2xlsx alone is several",
+    "hundred objects and puts dozens of UNCLASSIFIED ZCL_EXCEL* classes on sheet 1."
   ],
   "third_party": {
     "name_patterns": [
@@ -1792,11 +1834,15 @@
     "T-Code) points at a peer or at standard SAP and must not absorb it."
   ],
   "fold_edges": [
+    "CDS_QUERY_IMPL",
     "TCODE_PGM",
+    "TCODE_CLASS",
     "PARAM_REPORT",
     "PARAM_MAINTAINS",
     "PARAM_VARIANT",
     "INCLUDE",
+    "GEN_INCLUDE",
+    "FORM_INTERFACE",
     "FUGR_INCLUDE",
     "CALL_FM",
     "CALL_FM_FUGR",
@@ -1844,7 +1890,8 @@
     "ENHANCES_SPOT",
     "ENHANCES_OBJECT",
     "ENHANCES_INTF",
-    "CMOD_MEMBER"
+    "CMOD_MEMBER",
+    "CDS_EXTENDS"
   ],
   "scripts": {
     "greek": "Ͱ-Ͽἀ-῿",
@@ -2576,12 +2623,51 @@
       "SD"
     ],
     [
-      "^RF(?!C)[A-Z]{2}",
+      "^RF(?!C|ID)[A-Z]{2}",
       "FI"
-    ]
+    ],
+    ["^CL_FINS_", "FI"],
+    ["^ES_FINS_", "FI"],
+    ["^BADI_FINS_", "FI"],
+    ["^FIN_ACDOC_", "FI"],
+    ["^SAPLACC\\d", "FI"],
+    ["^SAPLF050$", "FI"],
+    ["^F050S\\d", "FI"],
+    ["^FEB0000\\d", "FI"],
+    ["^(IF_EX_)?FIEB_", "FI"],
+    ["^BADI_JVA_", "FI"],
+    ["^(SAPL)?AIST", "FI"],
+    ["^RA(BEST|GITT)", "FI"],
+    ["^C_JOURNALENTRYITEMBROWSER", "FI"],
+    ["^[CEIP]_(JOURNALENTRYITEM|GLACCOUNTLINEITEM|GLACCOUNTBALANCE|ACCOUNTINGDOCUMENTJOURNAL|COMPACTJOURNAL|ACTUALPLANJRNLENTRYITEM|OPERATIONALACCTGDOCITEM)", "FI"],
+    ["^FIN_SUBVAL_JOURNALENTRYITEM", "FI"],
+    ["^CTE_FIN_SUBS_", "FI"],
+    ["^FIN_SUBVAL_PLANNINGENTRYITEM", "CO"],
+    ["^E_FINANCIALPLANNINGENTRYITEM", "CO"],
+    ["^C_COSTCENTERQ\\d", "CO"],
+    ["^C_PROJECT(PLANACT)?Q\\d", "PS"],
+    ["^(NSDM_)?E_(MSEG|MATERIALDOCUMENTITEM)", "MM"],
+    ["^CL_MMIV_", "MM"],
+    ["^CL_WRF_PREPAYMENT", "MM"],
+    ["^H[A-Z0-9]{2}CALC0$", "HR"],
+    ["^RPTARQ", "HR"],
+    ["^RPTIME00$", "HR"],
+    ["^RPUTRBK0$", "HR"],
+    ["^RPCDPU0\\d$", "HR"],
+    ["^SAPMP\\d", "HR"],
+    ["^H[A-Z0-9]{2}CWTR0", "HR"],
+    ["^(CL_)?HCMFAB_", "HR"],
+    ["^CL_HRPAY", "HR"],
+    ["^CL_HRPA_INFOTYPE_", "HR"],
+    ["^IF_EX_HRPY_", "HR"],
+    ["^/IWPGW/", "@TECHNICAL"],
+    ["^/IWWRK/", "@TECHNICAL"],
+    ["^WF_(INBOX_)?TASK_SUPPORT", "@TECHNICAL"],
+    ["^SAPLSVIX$", "@TECHNICAL"]
   ],
   "entry_edges": [
     "TCODE_PGM",
+    "TCODE_CLASS",
     "PARAM_REPORT",
     "PARAM_CALLS_TCODE",
     "PARAM_VARIANT_OF",
@@ -2960,6 +3046,7 @@
     "program's entry-point closure and must not become a member row."
   ],
   "composition_edges": [
+    "SFPI_PARAM",
     "DDIC_FIELD",
     "DDIC_INCLUDE",
     "DDIC_DOMAIN",
@@ -2969,6 +3056,7 @@
     "USES_TABLE",
     "USES_FORM",
     "INCLUDE",
+    "GEN_INCLUDE",
     "FUGR_INCLUDE",
     "QUERY_INFOSET",
     "QUERY_USERGROUP",
@@ -3023,6 +3111,10 @@
     "MARA is skipped in the table rules -- see _comment_non_discriminating."
   ],
   "std_data_elements": [
+    ["TRFAR", "HR"], ["TRFGB", "HR"], ["TRFGR", "HR"], ["TRFST", "HR"],
+    ["SCHKN", "HR"], ["MOLGA", "HR"], ["MOSID", "HR"], ["DZEITY", "HR"], ["DZMODN", "HR"],
+    ["PT_", "HR"], ["LGART", "HR"], ["PERSA", "HR"], ["BTRTL", "HR"], ["PLANS", "HR"],
+    ["ORGEH", "HR"],
     [
       "PAE_",
       "HR"
@@ -3324,8 +3416,10 @@
     "QUERY_INFOSET",
     "ENHANCES_OBJECT",
     "ENHANCES_CLASS",
+    "CDS_EXTENDS",
     "DIAL_PROG",
     "TCODE_PGM",
+    "TCODE_CLASS",
     "VARIANT_IN_TCVARIANT",
     "RUNS_QUERY"
   ],
@@ -3333,7 +3427,7 @@
     "Standard programs and transactions that every module uses, so wrapping one says",
     "nothing about the wrapper. SM30 maintains a table -- the module belongs to the",
     "TABLE, not to SM30 -- and SAPLSVAR is the variant dialog, SAPLSLVC_FULLSCREEN the",
-    "ALV grid. Mapping any of them to a module would attribute twenty unrelated units to",
+    "ALV grid. Mapping any of them to a module would attribute many unrelated units to",
     "whatever bucket the list happened to name; leaving them out of the tables entirely",
     "would instead park them on the research worklist forever. So they are listed here:",
     "known, and known to carry no module.",

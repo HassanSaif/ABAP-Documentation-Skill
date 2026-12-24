@@ -30,9 +30,102 @@ import json
 import random
 import re
 
+from . import __version__
 from . import heldout as H
+from . import overrides as OV
 
 csv.field_size_limit(10_000_000)
+
+SPOT_COLS = ["stratum", "unit_id", "root_object", "role", "machine_ticks",
+             "confidence", "evidence",
+             "reviewer_verdict(CORRECT/INCOMPLETE/WRONG)", "correct_modules", "note"]
+_VERDICT_COL = SPOT_COLS[7]
+_VERDICTS = ("CORRECT", "INCOMPLETE", "WRONG")
+# Acceptance levels of the manual review, per confidence stratum.
+_ACCEPT = (("HIGH", 90.0), ("MEDIUM", 75.0), ("LOW", 60.0))
+
+
+def spot_previous(cfg):
+    """Verdicts a reviewer already typed into spotcheck_sample.csv.
+
+    (stratum, root_object) -> verdict, the ticks it was given on, modules, note. The
+    sample is rewritten by every validate run; a rewrite that blanked the verdict
+    columns would lose the review the first time anyone re-ran the gates."""
+    out = {}
+    for r in _read(cfg.work("spotcheck_sample.csv"), ","):
+        verdict = (r.get(_VERDICT_COL) or "").strip().upper()
+        if verdict:
+            out[(r.get("stratum", ""), r.get("root_object", ""))] = {
+                "verdict": verdict, "ticks": r.get("machine_ticks", ""),
+                "correct_modules": r.get("correct_modules", ""),
+                "note": r.get("note", "")}
+    return out
+
+
+def spot_outcome(pairs):
+    """pairs: [(stratum, verdict or '')] -> the state of the manual review."""
+    groups = {}
+    for key, need in _ACCEPT:
+        mine = [v for s, v in pairs if s.upper().startswith(key)]
+        done = [v for v in mine if v in _VERDICTS]
+        ok = sum(1 for v in done if v == "CORRECT")
+        groups[key] = {"sampled": len(mine), "reviewed": len(done), "correct": ok,
+                       "pct": round(100.0 * ok / len(done), 1) if done else None,
+                       "needed_pct": need}
+    sampled = len(pairs)
+    reviewed = sum(1 for _s, v in pairs if v in _VERDICTS)
+    failing = [k for k, g in groups.items()
+               if g["reviewed"] and g["pct"] < g["needed_pct"]]
+    complete = all(g["reviewed"] == g["sampled"] for g in groups.values())
+    if not reviewed:
+        status = "NOT PERFORMED"
+    elif failing:
+        status = "FAILED"
+    else:
+        status = "PASSED" if complete else "PARTIAL"
+    parts = [f"{k} {g['correct']}/{g['reviewed']} correct"
+             + (f" = {g['pct']:.0f}% (needs {g['needed_pct']:.0f}%)"
+                if g["reviewed"] else f" (0 of {g['sampled']} reviewed)")
+             for k, g in groups.items() if g["sampled"]]
+    summary = (f"{status}: {reviewed} of {sampled} sampled rows carry a reviewer "
+               f"verdict" + ("; " + "; ".join(parts) if reviewed else ""))
+    return {"status": status, "sampled": sampled, "reviewed": reviewed,
+            "groups": groups, "summary": summary}
+
+
+def spot_outcome_for(cfg, matrix):
+    """The review state as it stands on disk, for the renderer.
+
+    A verdict counts only while the row still carries the ticks it was given on."""
+    now = {r["root_object"]: ",".join(m for m in cfg.all_modules if r.get(m) == "X")
+           for r in matrix}
+    pairs = []
+    for r in _read(cfg.work("spotcheck_sample.csv"), ","):
+        verdict = (r.get(_VERDICT_COL) or "").strip().upper()
+        same = now.get(r.get("root_object", "")) == r.get("machine_ticks", "")
+        pairs.append((r.get("stratum", ""), verdict if same else ""))
+    return spot_outcome(pairs)
+
+
+def called_objects(evidence):
+    """The standard objects an evidence string cites as CALLED or ENHANCED.
+
+    The framework-noise gate has to test these, and only these. A substring test
+    over the whole evidence text fails a run merely because a program is named
+    ZSD_ADDRESS_LIST and 'SD_ADDRESS' is on the ignore list."""
+    for clause in (evidence or "").split("; "):
+        kind, sep, rest = clause.partition(":")
+        if not sep:
+            continue
+        if kind == "std-calls":
+            for name in rest.split(","):
+                yield name.strip()
+        elif kind in ("enhances", "spot"):
+            yield rest.split(" (")[0].strip()
+        elif kind == "corroborated by code data":
+            for item in rest.split(","):
+                if ":" not in item:
+                    yield item.strip()
 
 
 def _read(path, delim="\t"):
@@ -80,9 +173,35 @@ def run(cfg, verbose=True):
     roots = {r["root_object"] for r in matrix}
     folded = {m["member"] for m in members}
     universe = {r["object_name"] for r in signals}
-    covered = len(roots | (folded & universe)) + len(unattached)
+    # A unit a reviewer EXCLUDED by override is off sheet 1 on purpose. It is still
+    # accounted for -- by name, with the reviewer's reason -- so it stays in the
+    # identity instead of failing it for ever.
+    excluded_roots = {e["root_object"] for e in OV.load_excluded(cfg)} & universe
+    covered = len(roots | excluded_roots | (folded & universe)) + len(unattached)
     gate("roots + members + unattached == all objects", covered == len(universe),
-         f"{covered} covered of {len(universe)} scanned")
+         f"{covered} covered of {len(universe)} scanned"
+         + (f" ({len(excluded_roots - roots)} excluded by reviewer override)"
+            if excluded_roots - roots else ""))
+
+    # Objects whose file type the knowledge base does not list are outside that
+    # identity altogether, so it cannot notice them. This gate does.
+    scan_stats_path = cfg.work("scan_stats.json")
+    scan_stats = json.loads(scan_stats_path.read_text(encoding="utf-8")) \
+        if scan_stats_path.exists() else {}
+    n_unknown = scan_stats.get("unrecognised_objects", 0)
+    gate("every object file is of a type the index models", n_unknown == 0,
+         (f"{n_unknown} objects NOT INDEXED: "
+          + ", ".join(f"{t} {c}" for t, c in
+                      (scan_stats.get("unrecognised_by_type") or {}).items())
+          + " -- listed in unrecognised_objects.tsv and on the 'Not Indexed' sheet; "
+            "add the type under knowledge.object_types.known to index it")
+         if n_unknown else "no unrecognised object files", on_fail="WARN")
+    foreign = scan_stats.get("undeclared_namespaces") or {}
+    gate("every namespace in the tree is classified", not foreign,
+         (", ".join(f"{ns} {c} objects" for ns, c in foreign.items())
+          + " treated as STANDARD code -- list the customer's own under "
+            "naming.custom_namespaces, SAP's under knowledge.sap_namespaces")
+         if foreign else "no unclassified namespace", on_fail="WARN")
 
     if verbose:
         print("\nheld-out validation (rule R1)")
@@ -94,7 +213,13 @@ def run(cfg, verbose=True):
     ref = H.load_reference(spec)
     ha = H.agreement(pkg_sets, spec)
     misses = []
-    if ha is None:
+    held_problem = H.problem(spec)
+    if ha is None and held_problem:
+        check("package map agrees with a held-out source", "FAIL",
+              f"CONFIGURED BUT UNUSABLE -- {held_problem}. Fix validation.held_out, "
+              "or remove it to state plainly that R1 is unvalidated.")
+        mrate = None
+    elif ha is None:
         check("package map agrees with a held-out source", "WARN",
               "NOT VALIDATED -- no validation.held_out.csv configured. Any SAP-side "
               "export with object_name + package columns closes this gap.")
@@ -170,8 +295,8 @@ def run(cfg, verbose=True):
     # The one check in this file that validates the RULES rather than the output. Name
     # evidence and content evidence are independent: the first reads what an object is
     # called, the second what it actually touches. Where both fire they should mostly
-    # agree, and the disagreements are the best triage list in the whole build -- this
-    # is what caught a master-data family ticking MM on the asset master and the chart
+    # agree, and the disagreements are the best triage list in the whole build -- a
+    # typical catch is a master-data family ticking MM on the asset master and the chart
     # of accounts, both of which are FI.
     #
     # Healthy estates agree well above the configured floor; a low figure means a
@@ -253,9 +378,17 @@ def run(cfg, verbose=True):
     if ruled_out:
         named, silenced = collections.Counter(), collections.defaultdict(list)
         for row in matrix:
-            mods = set()
-            for grp in _RULED_OUT_RX.findall(row.get("notes") or ""):
-                mods |= {m for m in grp.split(",") if m}
+            # The structured column, written in full by `attribute`. The notes cell
+            # is prose for a reader and is shortened; parsing it lets this gate pass
+            # while a unit sits at zero ticks. The regex is only for a matrix that has
+            # no such column.
+            named_raw = row.get("ruled_out_named")
+            if named_raw is not None:
+                mods = {m.strip() for m in named_raw.split(",") if m.strip()}
+            else:
+                mods = set()
+                for grp in _RULED_OUT_RX.findall(row.get("notes") or ""):
+                    mods |= {m for m in grp.split(",") if m}
             for m in mods:
                 named[m] += 1
                 if not any((row.get(c) or "").strip() for c in cfg.all_modules):
@@ -282,8 +415,21 @@ def run(cfg, verbose=True):
     share = 100.0 * unmapped_objs / mapped_total if mapped_total else 0.0
     gate("packages without a module mapping cover < 5% of objects", share < 5.0,
          f"{len(unmapped)} packages, {unmapped_objs} objects = {share:.1f}%"
-         + (f"  (largest: {', '.join(list(unmapped)[:3])})" if unmapped else ""),
+         + (f"  (largest: {', '.join(list(unmapped)[:3])})" if unmapped else "")
+         + (f"; {len(pkg_stats.get('packages_undecided') or [])} of them still at "
+            "null = not decided" if pkg_stats.get("packages_undecided") else ""),
          on_fail="WARN" if share < 15.0 else "FAIL")
+
+    # `[]` is "decided: no module meaning". A config from a version without `null` may
+    # hold it for packages that were only ever parked, never decided; those cannot be
+    # told apart from a real decision, so they are named here until the owner confirms
+    # them.
+    unconfirmed = pkg_stats.get("packages_empty_unconfirmed") or []
+    gate("an empty package mapping is a recorded decision", not unconfirmed,
+         (f"{len(unconfirmed)} package(s) at [] are still listed under "
+          f"_packages_needing_a_decision: {', '.join(unconfirmed[:5])} -- delete them "
+          "from that list to confirm, or set them to null to reopen")
+         if unconfirmed else "no unconfirmed empty mapping", on_fail="WARN")
 
     # --- per-object coverage ----------------------------------------------------------
     # The workbook now states a per-OBJECT figure, so it needs a gate of its own. The
@@ -298,19 +444,24 @@ def run(cfg, verbose=True):
              st.get("gaps", 1) == 0,
              f"{st.get('accounted_for')}/{st.get('objects')} = "
              f"{st.get('accounted_pct')}%; {st.get('gaps')} with no answer, "
-             f"{st.get('ruled_out')} ruled out")
+             f"{st.get('ruled_out')} ruled out, "
+             f"{st.get('excluded', 0)} excluded by decision")
         min_obj = T.get("min_object_ticked_pct", 95.0)
-        gate(f"objects with >= 1 tick >= {min_obj:.0f}%",
+        # Denominator: objects IN SCOPE. An object excluded by a recorded decision was
+        # never asked for a module, so counting it against the tick rate would make a
+        # correct exclusion look like a coverage failure.
+        gate(f"in-scope objects with >= 1 tick >= {min_obj:.0f}%",
              st.get("coverage_pct", 0) >= min_obj,
-             f"{st.get('covered')}/{st.get('objects')} = "
+             f"{st.get('covered')}/{st.get('in_scope', st.get('objects'))} = "
              f"{st.get('coverage_pct')}%")
 
     if verbose:
         print("\nadversarial")
     tp = [r["root_object"] for r in matrix
           if packages.get(r["root_object"], "") in cfg.excluded_packages
-          or cfg.is_third_party_name(r["root_object"])]
-    gate("no third-party rows on Sheet 1", not tp, f"{len(tp)} found {tp[:5]}")
+          or cfg.is_excluded_name(r["root_object"])]
+    gate("no third-party or excluded rows on Sheet 1", not tp,
+         f"{len(tp)} found {tp[:5]}")
 
     if cfg.core:
         worst_n, worst_m = max((sum(1 for r in matrix if r.get(m) == "X"), m)
@@ -329,8 +480,8 @@ def run(cfg, verbose=True):
          f"{len(empty_ev)} ticked with no evidence")
 
     noise = [r["root_object"] for r in matrix
-             if any(ig in (r.get("evidence") or "").upper()
-                    for ig in cfg.std_call_ignore)]
+             if any(t.upper().lstrip("/").startswith(cfg.std_call_ignore)
+                    for t in called_objects(r.get("evidence")) if t)]
     gate("framework noise never used as evidence", not noise,
          f"{len(noise)} found {noise[:3]}")
 
@@ -378,28 +529,48 @@ def run(cfg, verbose=True):
         "forms": [r for r in matrix if "form" in r.get("role", "").lower()],
         "proposed module": [r for r in matrix if r.get("proposed_modules")],
     }
+    # Verdicts already typed in survive the rewrite -- for as long as the row still
+    # carries the ticks they were given on. A verdict on ticks that have since changed
+    # is not a verdict on this row; it is kept in the note and the row asks again.
+    previous = spot_previous(cfg)
     sample = []
     for label, pool in strata.items():
         k = min(10, len(pool))
         for r in (rng.sample(pool, k) if pool else []):
-            sample.append([label, r["unit_id"], r["root_object"], r["role"],
-                           ",".join(m for m in cfg.all_modules if r.get(m) == "X"),
+            ticks = ",".join(m for m in cfg.all_modules if r.get(m) == "X")
+            verdict = correct = note = ""
+            old = previous.get((label, r["root_object"]))
+            if old and old["ticks"] == ticks:
+                verdict, correct, note = (old["verdict"], old["correct_modules"],
+                                          old["note"])
+            elif old:
+                note = (f"re-review: judged {old['verdict']} when the ticks were "
+                        f"[{old['ticks'] or 'none'}]")
+            sample.append([label, r["unit_id"], r["root_object"], r["role"], ticks,
                            r.get("confidence", ""), r.get("evidence", "")[:160],
-                           "", "", ""])
+                           verdict, correct, note])
     spath = cfg.work("spotcheck_sample.csv")
     with spath.open("w", encoding="utf-8-sig", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
-        w.writerow(["stratum", "unit_id", "root_object", "role", "machine_ticks",
-                    "confidence", "evidence",
-                    "reviewer_verdict(CORRECT/INCOMPLETE/WRONG)", "correct_modules",
-                    "note"])
+        w.writerow(SPOT_COLS)
         w.writerows(sample)
+    spot = spot_outcome([(s[0], s[7]) for s in sample])
+    cfg.work("spotcheck_result.json").write_text(json.dumps(spot, indent=2),
+                                                 encoding="utf-8")
+    if verbose:
+        print("\nmanual review")
+    check("manual spot-check done and within its acceptance levels",
+          {"PASSED": "PASS", "FAILED": "FAIL"}.get(spot["status"], "WARN"),
+          spot["summary"] + ("" if spot["reviewed"] else
+                             " -- fill in the verdict column of spotcheck_sample.csv "
+                             "and re-run `validate`"))
     if verbose:
         print(f"\nstratified sample: {len(sample)} rows -> {cfg.rel(spath)} "
               f"(seed {cfg.seed}, reproducible)")
 
     report_path = write_report(cfg, results, matrix, misses, sample, ha, mrate,
-                               prop_by_mod, unmapped, conflicts, rate)
+                               prop_by_mod, unmapped, conflicts, rate,
+                               spot=spot, held_problem=held_problem)
     failed = [r for r in results if r[1] == "FAIL"]
     warned = [r for r in results if r[1] == "WARN"]
     if verbose:
@@ -413,12 +584,19 @@ def run(cfg, verbose=True):
 
 
 def write_report(cfg, results, matrix, misses, sample, ha, mrate, proposals,
-                 unmapped, conflicts=(), agreement=None):
+                 unmapped, conflicts=(), agreement=None, spot=None, held_problem=""):
     n = len(matrix)
+    build = {}
+    bpath = cfg.work("build.json")
+    if bpath.exists():
+        build = json.loads(bpath.read_text(encoding="utf-8"))
     passed = sum(1 for r in results if r[1] == "PASS")
     warned = sum(1 for r in results if r[1] == "WARN")
     failed = sum(1 for r in results if r[1] == "FAIL")
     L = ["# Appendix — Module Index validation", "",
+         f"Produced by abap-module-index {__version__}"
+         + (f", build `{build['build_id']}`" if build.get("build_id") else "") + ".",
+         "",
          f"{len(results)} automated checks: **{passed} passed**, {warned} warned, "
          f"{failed} failed.", "",
          "| Check | Result | Detail |", "|---|---|---|"]
@@ -443,10 +621,15 @@ def write_report(cfg, results, matrix, misses, sample, ha, mrate, proposals,
             for obj, exp, got in misses:
                 L.append(f"| `{obj}` | {', '.join(exp)} | {', '.join(got) or '—'} |")
             L.append("")
+    elif held_problem:
+        L += [f"**Not performed — the configured held-out source is unusable:** "
+              f"{held_problem}. Rule R1 rests on the package map alone until "
+              "`validation.held_out` is corrected.", ""]
     else:
-        L += ["**Not performed.** No held-out source is configured, so rule R1 — the "
-              "only AUTHORITATIVE signal in the ladder — rests on the package map "
-              "alone. Configure `validation.held_out` with any SAP-side export "
+        L += ["**Not performed.** No held-out source is configured, so rule R1 (home "
+              "package) — the signal most HIGH-confidence ticks rest on — has only "
+              "the package map behind it. Configure `validation.held_out` with any "
+              "SAP-side export "
               "carrying object and package columns (ATC results, a cloud-readiness "
               "check, a custom-code register) and this becomes a hard number.", ""]
 
@@ -493,8 +676,22 @@ def write_report(cfg, results, matrix, misses, sample, ha, mrate, proposals,
                      f"{', '.join(ticked) or '—'} |")
         L.append("")
 
-    L += ["## Manual spot-check", "",
-          f"`spotcheck_sample.csv` holds a stratified sample of **{len(sample)} "
+    L += ["## Manual spot-check", ""]
+    if spot:
+        L += [f"**Outcome: {spot['summary']}.**", ""]
+        if spot["reviewed"]:
+            L += ["| Stratum | Sampled | Reviewed | Correct | Needed |",
+                  "|---|---:|---:|---:|---:|"]
+            for key, g in spot["groups"].items():
+                pct = f"{g['pct']:.0f}%" if g["pct"] is not None else "—"
+                L.append(f"| {key} | {g['sampled']} | {g['reviewed']} | "
+                         f"{g['correct']} ({pct}) | {g['needed_pct']:.0f}% |")
+            L.append("")
+        else:
+            L += ["No row of the sample carries a reviewer verdict, so this index has "
+                  "NOT been through the manual review. The automated gates above are "
+                  "internal consistency; they are not a substitute for it.", ""]
+    L += [f"`spotcheck_sample.csv` holds a stratified sample of **{len(sample)} "
           f"units**, drawn with a fixed seed ({cfg.seed}) so the sample is reproducible "
           "and re-auditable.", "",
           "Procedure per row: open the object in the source tree, read its description "

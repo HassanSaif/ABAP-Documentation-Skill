@@ -1,6 +1,6 @@
 # Worked example — a compliant Full v1 per-object doc
 
-> This file is a **reference for the model**, not a doc to copy into any repo. It shows what a passing 11-section doc looks like for a small fictional object. Note: every section is its own numbered `##` header; §9 is honest about defects; §11 separates read-from-code facts from naming-based guesses; the footer declares the tier.
+> This file is a **reference for the model**, not a doc to copy into any repo. It shows what a passing 11-section doc looks like for a small fictional object. Note: §1 opens with the business value and only then names the person and what they do — it is not a walkthrough of the screen; the `**Covers:**` line declares the program the T-Code starts, so one document accounts for both; every section is its own numbered `##` header; §9 is honest about defects; §11 separates read-from-code facts from naming-based guesses; the footer declares the tier.
 
 ---
 
@@ -8,11 +8,17 @@
 
 > **Quick facts** · Module: MM · Type: T-Code → Program · Package: `ZMM_LOGISTICS` · T-Code path: ZMM_GRN_UPL · Handler: `ZMM_R_GRN_UPLOAD` · Source: `zmm_logistics/src/zmm_r_grn_upload.prog.abap`
 
+**Covers:** ZMM_GRN_UPL, ZMM_R_GRN_UPLOAD
+
 ---
 
 ## 1. End-User Story
 
-A warehouse supervisor at a branch receives goods against multiple POs per day. Instead of posting MIGO line-by-line, they export the delivery note register to Excel, run ZMM_GRN_UPL, pick the file, and review a traffic-light ALV of validated rows before posting. Successfully posted rows show the material document number; failed rows show the exact BAPI error so the supervisor can correct the sheet and re-run only the failures.
+Goods arriving at a branch are worth nothing to the business until the receipt is posted: the stock cannot be picked or sold, the supplier's invoice cannot be matched against the purchase order, and at month-end every unposted delivery is a manual accrual for accounting. Posting each delivery line by hand does not keep up with a branch that receives against many purchase orders a day, so receipts are posted late and accounts payable ends up chasing the branches. `ZMM_GRN_UPL` exists to close that gap — it turns the day's delivery-note register into posted goods receipts in one run, so stock is available the same day and invoices match without follow-up.
+
+The person is the branch **warehouse supervisor**: they upload the register they already keep in Excel and get back, row by row, which receipts were posted (with the material document number) and which were rejected and why — so only the rejected rows have to be corrected and run again. Accounts payable and the branch's sales desk are the downstream users of the result; neither ever starts the transaction.
+
+What it costs when it goes wrong: every row in the file posts real stock and a real GR/IR value, and the test run does not repeat the open-quantity check (see §9) — a file that was green in test can still be rejected, or post against a purchase order that has been received in the meantime.
 
 ---
 
@@ -114,6 +120,7 @@ Movement type is hard-coded (see §9) — no customising table. Tolerance behavi
 - **Sister objects:** [`ZMM_GRN_REP`](../tcodes/ZMM_GRN_REP.md) (log-viewer T-Code over `ZMM_GRN_LOG`).
 - **Related enhancements:** none found (grepped `ENHANCEMENT-POINT` / BAdI calls — none).
 - **Related CDS:** none.
+- **Object set and method:** `grep -ril "zmm_grn_upl\|zmm_r_grn_upload"` over the whole repository (excluding `docs/`): the `tran.xml`, the program and its XML, the parser class. No launchpad tile (`*.wdcc.xml`) or authorization default (`*.sush.xml`) names the T-Code.
 
 ---
 

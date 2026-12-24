@@ -2,13 +2,15 @@
 name: abap-document-object
 description: Use this skill to produce or refresh the per-object drill-down for a SINGLE ABAP object (T-Code, OData service, SICF node, BAdI implementation, class, function group, orphan program, or CDS view) without going through the full repo-wide inventory and coverage-audit dance. Triggers on requests like "document T-Code ZXX01", "drill ZCL_FOO_BAR", "write the doc for OData service ZBAR_SRV", "create the per-object doc for BAdI impl ZBADI_X", "refresh the doc for ZPROG_NAME". Apply the 11-section template from the `abap-documentation` skill, write the file to `docs/{area}/{NAME}.md`, and update reciprocal cross-references on linked docs. Do NOT use this skill for repo-wide passes, coverage audits, or "document this whole repo" requests — use `abap-documentation` for those.
 metadata:
-  version: "2.1.1"
+  version: "2.2.0"
 ---
 
 # ABAP Document-Object Skill (one-shot, single object)
 
 The companion skill to `abap-documentation`. Use this when the user wants the drill-down for **one** named object, not a whole pass.
 
+> Written against `abap-documentation` 2.4.0 (its scripts and `references/` files are named below).
+>
 > If the `abap-documentation` skill is installed in this environment, use its embedded 11-section template and `module-vocab.md` directly. If it is NOT available (e.g. only this skill was uploaded), the numbered section list in step 4 below is the binding contract — every section must appear as its own numbered `##` header, using `_Not applicable — <reason>_` where a section doesn't apply.
 
 > **Don't run** the full Phase-1 inventory script or rebuild the coverage matrix. Touch only what's needed for the named object and its reciprocal cross-references.
@@ -83,16 +85,16 @@ and *how*; this block is *what is not negotiable*.
 | Name pattern | Likely type | Lookup |
 |---|---|---|
 | 4–20 chars, `Z*` or `Y*`, no underscore-suffix conventions | Could be T-Code, program, or class — disambiguate by searching | Glob `**/src/*.tran.xml`, `**/src/*.prog.abap`, `**/src/*.clas.abap` |
-| Ends in `_SRV` / `_CDS` / starts `ZCDP_` / `ZDMS_` | OData service | Glob `**/src/*.iwsv.xml` and `*.sicf.xml` |
+| Ends in `_SRV`, or carries the repository's own service prefix | OData service | Glob `**/src/*.iwsv.xml` and `*.sicf.xml` |
 | Starts `ZCL_*` / `ZIF_*` / `ZCX_*` | Class / interface | Glob `**/src/*.clas.abap` |
 | Starts `Z_BADI_*` / `Z*_BADI_*` / matches enhancement convention | BAdI impl / Hook | Glob `**/src/*.enho.xml` |
 | Looks like a function-group name (often shorter) | Function group | Glob `**/src/*.fugr.xml` |
 | All-caps, contains `_VW` or similar CDS-naming | CDS view | Glob `**/src/*.ddls.asddls` |
 | Ends `_B` / paired with a `.srvb.xml` | **RAP service binding** — a published OData endpoint, independent of SEGW | Glob `**/src/*.srvb.xml`; then `.srvd`, the projection CDS, and the `.bdef.asbdef` |
 | Starts `ZBP_*`, or a `.bdef.asbdef` exists for the entity | **RAP behaviour implementation** | Read the `.bdef` first — it declares the write surface — then the handler class |
-| A T-Code whose `*.tran.xml` has an **empty `<PGMNA>`** | **Parameter / query / variant transaction** — not a dead end | Read `<PARAM>`: `/*SM30 VIEWNAME=` → maintenance view (then `*.tobj.xml` + the maintenance function group); `REPORTTYPE=AQ` → an SAP Query (look for its `*.aqqu.xml` — abapGit does serialize queries); otherwise a parameter txn onto another T-Code |
+| A T-Code whose `*.tran.xml` has an **empty `<PGMNA>`** | **Parameter / query / variant / OO transaction** — not a dead end | Read `<PARAM>`: `/*SM30 VIEWNAME=` → maintenance view (then `*.tobj.xml` + the maintenance function group); `REPORTTYPE=AQ` → an SAP Query (look for its `*.aqqu.xml` — abapGit does serialize queries); `@@<TCODE> <variant>` → a variant transaction; `\CLASS=…\METHOD=…` → an OO transaction; otherwise a parameter txn onto another T-Code. If `docs/_index/raw/tran.tsv` exists, its `target_kind` / `target` columns already say which |
 | A 30-char hash filename | **hash-named satellite** (authorization defaults, launchpad config, MIME) | Never identify by filename — read `<DISPLAY_NAME>` / `<CONFIG_ID>` inside, and document it inside its host's doc |
-| An e-mail template ID (often `ZZ1_*`, may contain spaces or hyphens) | **E-mail template** — a host without ABAP | Glob `**/src/*.smtg.xml` and match `<HEADER><ID>` (the filename is cut at the first space); see `abap-documentation` → "Host families without ABAP files" |
+| An e-mail template ID (often `ZZ1_*`, may contain spaces or hyphens) | **E-mail template** — a host without ABAP | Glob `**/src/*.smtg.xml` and match `<HEADER><ID>` (the filename is cut at the first space); see `abap-documentation` → `references/object-families.md` → "Host families without ABAP files" |
 | A query name, or a T-Code whose `<PARAM>` has `REPORTTYPE=AQ` | **SAP query** — a host without ABAP | Glob `**/src/*.aqqu.xml` (`<user group> <query>.aqqu.xml`), then the InfoSet `*.aqsg.xml` |
 | A BSP / UI5 app name, or an app id from the launchpad | **BSP / UI5 application** | `**/src/<app>.wapa.xml`, then `<app>.wapa.manifest.json` → `dataSources` names its OData service |
 | A BOR object type, or a program with `SUBC = S` | **BOR object type** and its program | `**/src/*.sobj.xml`: `TOJTB-PARENT` (subtype vs stand-alone) and `TOJTB-PROGNAME` (the program) |
@@ -135,13 +137,16 @@ Files to expect, per object kind:
   class (`lhc_*` / `lsc_*` locals, or `ZBP_*`).
 - **BAdI impls:** the `.enho.xml`, the impl class.
 - **Function groups:** the FG `.xml` and every `.fugr.<fm>.abap` — **plus a `.sush.xml` (type `RF`) for each
-  RFC-enabled FM**.
+  RFC-enabled FM**. Which FMs are remote-enabled is `<REMOTE_CALL>` on the function's row in the group's
+  `.fugr.xml` — the FM source file does not say; and the group's includes are serialized in the same
+  `<grp>.fugr.<member>.abap` shape as its FMs (the `<FUNCNAME>` list tells them apart).
 
 ### 2b. Pull in the object's SATELLITES
 
 Some object families never get their own document — they exist to say something *about another object*, and
 their content belongs in **that object's** doc. Before writing, search for satellites pointing at your object
-and fold what they say into the right section:
+and fold what they say into the right section (this is the short form of the table in `abap-documentation` →
+`references/object-families.md`, kept here so this skill also works on its own):
 
 | Satellite family | Points at | Fold into |
 |---|---|---|
@@ -158,16 +163,7 @@ and fold what they say into the right section:
 find a T-Code's tile by reading the T-Code — you have to search the tile family for the T-Code's name. Do that
 search explicitly; otherwise the reachability answer is silently missing from every doc you write.
 
-### 2c. Original step — files already known
-
-- Primary source (e.g. `ZCL_FOO.clas.abap`).
-- Companion files (`.clas.xml`, `.iwsv.xml`, `.sicf.xml`).
-- For T-Codes: the `tran.xml`, the target program/screen, every include the program uses.
-- For OData: the `.iwsv.xml`, `.iwmo.xml`, the DPC class, the MPC class, the SICF node.
-- For BAdI impls: the `.enho.xml`, the impl class.
-- For function groups: the FG `.xml` and every `.fugr.<fm>.abap`.
-
-### 2d. Include the files that are ABAP but are not named `*.abap`
+### 2c. Include the files that are ABAP but are not named `*.abap`
 
 When you enumerate the object's sources, remember that a `*.abap` glob is not the whole program:
 
@@ -184,7 +180,7 @@ file sets you read. A count or a "none found" claim is only meaningful with its 
 
 ### 3. Apply the alias / hidden-name check
 
-Even for a single object, run the relevant XML field check from `abap-documentation`'s "Hidden-name patterns" table. Cross-package splits are common; never assume the SICF and its OData impl are in the same package.
+Even for a single object, run the relevant XML field check from the "Hidden-name patterns" table in `abap-documentation` → `references/object-families.md`. Cross-package splits are common; never assume the SICF and its OData impl are in the same package.
 
 ### 3b. Select the reading grammar
 
@@ -217,7 +213,8 @@ and will eventually disagree with each other. They also trip the duplicate-§4 c
 descriptions of the same code converge.
 
 If the existing doc is filed under a family you think is wrong, say so in your report and leave it where
-it is. Moving a doc breaks every inbound link; that is the parent's call, not a side effect of your drill.
+it is. Moving a doc breaks every inbound link; that is the user's decision (or the dispatching agent's, if
+you were dispatched), not a side effect of your drill.
 
 **Search the name you are about to WRITE, not the name you arrived from.** These are routinely different
 objects, and searching the wrong one returns a clean result that means nothing. Arriving from a function
@@ -263,7 +260,56 @@ Use the **11-section template** from the `abap-documentation` skill verbatim:
 10. Cross-references
 11. Inferences & assumptions
 
-Write to `docs/<area>/<NAME>.md`. Use the area folder that already exists in the repo (`tcodes/`, `programs/`, `classes/`, `function_groups/`, `enhancements/`, `cds/`, `odata/`, `sicf/`).
+Around the 11 sections, three lines are part of the contract (they are in the embedded template; if the
+sibling skill is not installed, write them yourself):
+
+- under the title / quick-facts block, **`**Covers:** <NAME>, <other objects this document accounts for>`** —
+  only when the document accounts for more than the object it is named after (the program behind a T-Code, the
+  classes of a BAdI implementation, the provider classes of an OData service). Comma-separated. For an object
+  of another family that has the **same name**, add the kind — `` `<NAME>` (T-Code and program) `` — a shared
+  name alone is not counted;
+- in §10, **`- **Object set and method:**`** how the object's files were enumerated (the content search of
+  step 2) and over which file set;
+- as the last line, the footer **`*Doc version: v1 (Full deep drill) — <YYYY-MM-DD>*`**. A doc that is
+  deliberately not a full doc names its tier there instead — `(Thin — pointer to <target>)`, `(Stub — <why>)`.
+
+"Not applicable" always carries its reason (`_Not applicable — <reason>_`); §1, §3 and §4 are never Not
+applicable; if six or more sections would be, the object needs a Thin or Stub doc, not a padded full one.
+
+Write to `docs/<area>/<NAME>.md` (a namespaced object `/NS/NAME` is filed as `#NS#NAME.md`). Use the area folder
+that already exists in the repo:
+
+| Object | Area folder |
+|---|---|
+| T-Code · program · class · function group | `tcodes/` · `programs/` · `classes/` · `function_groups/` |
+| Enhancement / BAdI implementation / CMOD project · CDS view | `enhancements/` · `cds/` |
+| OData service (SEGW or RAP binding) · bespoke SICF node | `odata/` · `sicf/` |
+| Adobe form, Smart Form, SAPscript form | `forms/` |
+| SAP query | `queries/` |
+| E-mail template | the catalogue document for its process under `workflow/` (add the template ID to that document's `**Covers:**` line) |
+| BSP / UI5 application | the document of the OData service it calls (add the app to its `**Covers:**` line); `bsp/` only when it has no such service |
+| BOR object type | `bor/`, or the document of its program under `programs/` |
+
+### 4b. Run the compliance gate on the document you wrote
+
+If the `abap-documentation` skill is installed, its checker is the gate — the document is not "written" until
+it passes (`$SKILL_DIR` = that skill's folder: `~/.claude/skills/abap-documentation`, the project's
+`.claude/skills/abap-documentation`, or `skills/abap-documentation` inside the `abap-docs` plugin folder):
+
+```bash
+python "$SKILL_DIR"/scripts/check_template_compliance.py --repo-root . --strict --paths docs/<area>/<NAME>.md
+```
+
+- exit `0` — passed.
+- exit `1` — the report names the failing check (missing header, empty section, "Not applicable" without a
+  reason, template residue, a section-4 body identical to another document's, …). Fix the document from the
+  source and run it again. Do not add a tier marker to make it pass.
+- exit `2` — the gate did not run (wrong path, or the file is not directly inside a `docs/<area>/` folder).
+  Fix the command; this is never a pass.
+
+If the sibling skill is not installed, check by hand and say so in your final response: all 11 numbered `##`
+headers present and in order; no section empty; no placeholder text left; the object's name appears in the
+document; §4 cites line numbers.
 
 ### 5. Update reciprocal cross-references
 
@@ -273,9 +319,9 @@ For every doc you link to in §10:
 
 ### 6. Update the area README index and the `_index/<family>.md` table
 
-If the area has a `README.md` index, add a row for the new doc in the appropriate section. If the area has a `_index/<family>.md` raw table that shows "documented?" status, flip the cell for this object.
+If the area has a `README.md` index, add a row for the new doc in the appropriate section. The pages under `docs/_index/` are **generated** — never edit them by hand (the one exception is `docs/_index/sap_standard.md`, which is appended to by hand — hard rule 2c). If the `abap-documentation` skill is installed and `docs/_index/raw/` exists, re-run its `render_indices.py`: the `Doc` column of the family's page then links the object to the new document.
 
-Do NOT touch the repo-wide coverage matrix or `docs/_methodology.md` — that's the multi-object skill's job. Two exceptions, both from the hard rules: append new SAP-standard lookups to `docs/_index/sap_standard.md` (rule 2c), and record a newly confirmed partner namespace under "Namespaces in scope" in `docs/_methodology.md` (rule 1).
+Do NOT touch the repo-wide coverage matrix or `docs/_methodology.md` — that's the multi-object skill's job. Two exceptions, both from the hard rules: append new SAP-standard lookups to `docs/_index/sap_standard.md` (rule 2c), and record a newly confirmed partner namespace under "Namespaces in scope" in `docs/_methodology.md` (rule 1). If the repository has a `docs/_abapdoc.json`, add the namespace to its `namespaces` list too — that file is what the scripts read (`abap-documentation` → `references/scripts.md`).
 
 ---
 
@@ -305,8 +351,10 @@ If during the single-object drill you realise:
       the name the drill arrived from — and, if it existed, the file was **read in full and added to**
       rather than replaced. A `Write` reporting *"updated"* means a document was destroyed.
 - [ ] New `.md` file written to the correct `docs/<area>/`.
-- [ ] All 11 sections present (use "Not applicable — <reason>" rather than omitting).
-- [ ] **Object set enumerated by content search**, not by filename glob — and the method stated in §10.
+- [ ] All 11 sections present and in order (use "Not applicable — <reason>" rather than omitting; never for §1, §3 or §4).
+- [ ] Footer line with the doc version and tier; a `**Covers:**` line if the document accounts for more than its own object.
+- [ ] **Compliance gate run on the new document and exited `0`** (step 4b) — or, without the sibling skill, the manual check done and reported.
+- [ ] **Object set enumerated by content search**, not by filename glob — and the method stated in §10 ("Object set and method").
 - [ ] **Satellites folded in** (step 2b): authorization defaults in §7, tile/launchpad config in §1 and §7,
       metadata extensions and behaviour definitions in §2–§5. A satellite is never a separate doc.
 - [ ] §7 answers all three sources before concluding: `AUTHORITY-CHECK` in the ABAP, framework-level
@@ -315,7 +363,7 @@ If during the single-object drill you realise:
 - [ ] Source-object table in §3 enumerates every Z-source file touched.
 - [ ] §10 cross-references both upstream callers and downstream callees.
 - [ ] Reciprocal cross-references added to every linked existing doc.
-- [ ] Area README index row added.
+- [ ] Area README index row added; `docs/_index/` pages regenerated, not hand-edited.
 - [ ] For a maintenance-view transaction: §7 states the table authorization class from `*.tobj.xml`, and §4 distinguishes wired TMG event routines from unwired ones (checked *both* the `TVIMF` wiring and a `PERFORM` grep).
 - [ ] For a generated function group: its members were enumerated, not assumed generated — hand-written function modules parked in a maintenance function group are documented.
 - [ ] If the doc covers a FAMILY, its filename is a **real object name** from the inventory, not the stem the family shares — and every other member is named in the header line. Confirmed by the orphan count not rising.

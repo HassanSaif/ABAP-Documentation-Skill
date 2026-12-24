@@ -1,22 +1,91 @@
 #!/usr/bin/env python3
 """
-abap-documentation Index Renderer — turns `docs/_index/raw/*.tsv` into
-`docs/_index/<family>.md` markdown tables.
+abap-documentation Index Renderer -- turns `docs/_index/raw/*.tsv` into
+`docs/_index/<page>.md` markdown tables, one page per inventory family.
 
 For each family that hides its friendly name behind an SAP-generated identifier,
-the rendered markdown table shows BOTH columns visibly — never the on-disk name
-alone. The methodology depends on this for navigation.
+the rendered table shows BOTH columns -- never the on-disk name alone.
+
+Host-family pages get a `Doc` column: a link to the document that accounts for
+each object (its own doc, a `**Covers:**` line, or a linked host), `MISSING`
+for an in-scope object nothing documents yet, and `-` for out-of-scope rows.
+The pages are regenerated on every run -- never edit them by hand; re-run this
+script after writing docs to refresh the `Doc` column.
+
+Page notes are generic. Any figure in a note is computed from the TSVs of the
+repository being rendered.
 
 No third-party dependencies.
 
 Usage:
-    python render_indices.py [--repo-root .] [--index docs/_index/raw] [--output docs/_index]
+    python render_indices.py [--repo-root .] [--index docs/_index/raw]
+                             [--output docs/_index] [--docs docs]
+                             [--namespace /ABC/ ...]
 """
+from __future__ import annotations
 
 import argparse
 import csv
+import os
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abapdoc_common as common  # noqa: E402
+
+
+# --- notes whose figures are computed from the repository's own data ----------
+
+def _note_sxci(rows: list[dict], index_dir: Path) -> str:
+    enho = common.read_tsv(index_dir / "enho.tsv")
+    migrated = {common.norm_name(r.get("mig_badi_impl")) for r in enho} - {""}
+    names = {common.norm_name(r.get("sxci_name")) for r in rows} - {""}
+    twins = len(names & migrated)
+    note = ("Classic BAdI implementations. **Read with `enhancements.md`:** a MIGRATED classic "
+            "BAdI is serialized TWICE -- once here and once as an ENHO -- and the two names "
+            "often differ. The two families are de-duplicated on the ENHO's `mig_badi_impl` "
+            "column (shown there as *Migrated from (SXCI)*), never by name.")
+    if names:
+        note += (f" In this repository: {len(enho)} ENHO + {len(names)} SXCI - {twins} migrated "
+                 f"twins = {len(enho) + len(names) - twins} distinct implementations; "
+                 f"**{len(names) - twins} SXCI have no ENHO twin** and exist only in this index.")
+    return note
+
+
+def _note_tobj(rows: list[dict], index_dir: Path) -> str:
+    kinds = {"S": "table maintenance", "V": "view maintenance", "C": "view cluster",
+             "T": "individual transaction object"}
+    counts: dict[str, int] = {}
+    for r in rows:
+        k = (r.get("objecttype") or "").strip() or "?"
+        counts[k] = counts.get(k, 0) + 1
+    nc = sum(1 for r in rows if (r.get("cclass") or "").strip() == "&NC&")
+    suso = len(common.read_tsv(index_dir / "suso.tsv"))
+    note = ("**These are NOT authorization objects.** abapGit's `TOBJ` is the SAP **table/view "
+            "maintenance object** -- an `SE54` generated maintenance dialog registration, carrying "
+            "`TDDAT`/`TVDIR` and the table authorization GROUP (`Auth group`, `TDDAT-CCLASS`). An "
+            "authorization object serializes as **`SUSO`** (see `authorization_objects.md`"
+            f"{', ' + str(suso) + ' in this repository' if suso else ''}). "
+            "**`&NC&` means not classified: anyone with generic table-maintenance rights for the "
+            "catch-all group can edit that table.** `Events` lists the wired maintenance events "
+            "(`event:form routine`).")
+    if rows:
+        split = ", ".join(f"{n} `{k}` ({kinds.get(k, 'other')})" for k, n in sorted(counts.items()))
+        note += f" In this repository: {len(rows)} objects -- {split}; {nc} with `&NC&`."
+    return note
+
+
+def _note_fm(rows: list[dict], index_dir: Path) -> str:
+    funcs = sum(1 for r in rows if (r.get("kind") or "").startswith("FUNC"))
+    rfc = sum(1 for r in rows if (r.get("is_rfc") or "").strip())
+    note = ("One row per `<group>.fugr.<member>.abap` file -- function modules AND the group's "
+            "includes, so read `Kind`: `FUNC` hand-written function module, `FUNC_GEN` generated "
+            "maintenance module, `INCL_GEN` the group's own includes, `INCL_FOREIGN` an include of "
+            "another (usually SAP) group. `RFC?` comes from `<REMOTE_CALL>` in the group's XML. "
+            "RFC-enabled FMs are external-API touch points and make the parent group substantive.")
+    if rows:
+        note += f" In this repository: {funcs} function modules, {rfc} remote-enabled."
+    return note
 
 
 # (tsv-filename, output-md-filename, page title, columns to render [as TSV-key, display-header pairs], optional header note)
@@ -29,10 +98,11 @@ RENDER_CONFIG = [
          ("handler", "Handler (first)"),
          ("handlers", "Full handler chain"),
          ("handler_count", "#"),
+         ("url", "URL path"),
          ("file", "Source"),
      ],
      "HTTP service handlers active under `/sap/bc/...`. **Important — alias resolution:** "
-     "Filenames use the SAP-generated `ICF_NAME` (often `DS41*`). The friendly name used "
+     "Filenames use the `ICF_NAME`, which may be an SAP-generated identifier. The friendly name used "
      "in URLs is `ICFALTNME` inside the XML. Always check both columns when searching. "
      "**Handlers are a table, not a value:** a node may chain several handler classes in "
      "`ICFORDER` sequence, so read *Full handler chain*, not *Handler (first)*. "
@@ -70,9 +140,11 @@ RENDER_CONFIG = [
          ("tech_service_name", "Tech Name"),
          ("external_name", "External Name"),
          ("version", "Version"),
+         ("dpc_class", "Data provider class"),
          ("file", "Source"),
      ],
-     "Gateway OData service definitions (`*.iwsv.xml`). The `external_name` is the URL-facing name."
+     "Gateway OData service definitions (`*.iwsv.xml`). The `external_name` is the URL-facing name. "
+     "The data provider class is the generated base; the behaviour is in its `_EXT` subclass."
     ),
     ("iwsg.tsv", "odata_service_groups.md", "OData Service Groups",
      [
@@ -90,6 +162,7 @@ RENDER_CONFIG = [
          ("model_name", "Model Name"),
          ("external_name", "External Name"),
          ("version", "Version"),
+         ("mpc_class", "Model provider class"),
          ("file", "Source"),
      ],
      None,
@@ -123,12 +196,7 @@ RENDER_CONFIG = [
          ("descript", "Description"),
          ("file", "Source"),
      ],
-     "Classic BAdI implementations. **Read with `enhancements.md`:** a MIGRATED classic BAdI is "
-     "serialized TWICE -- once here and once as an ENHO -- and THE TWO NAMES OFTEN DIFFER (e.g. ENHO "
-     "ZXX_ORDER_UPDATE_CHECK carries MIG_BADI_IMPL = ZXX_ORDER_RELEASE). The two families are "
-     "deduplicated on the ENHO's `mig_badi_impl` column, not by name: distinct implementations = "
-     "ENHO + SXCI - migrated twins. **An SXCI with no ENHO twin** is invisible to coverage unless "
-     "this index is read."
+     _note_sxci
     ),
     ("enho.tsv", "enhancements.md", "Enhancement Implementations",
      [
@@ -140,9 +208,13 @@ RENDER_CONFIG = [
          ("hook_target", "Hook Target"),
          ("impl_class", "Impl Class"),
          ("mig_badi_impl", "Migrated from (SXCI)"),
+         ("target_type", "Target type"),
+         ("descript", "Description"),
          ("file", "Source"),
      ],
-     "BAdI / Hook / CLASENH implementations. Hidden field is the **target** spot (what the impl extends)."
+     "BAdI / Hook / CLASENH implementations (`Type` is the enhancement tool). The hidden field is the "
+     "**target** -- what the implementation extends: `BAdI Def` + `Spot` for a BAdI implementation, "
+     "`Hook Target` (the enhanced program / function group / class) for a source-code plug-in."
     ),
     ("clas.tsv", "classes.md", "Classes",
      [
@@ -169,9 +241,12 @@ RENDER_CONFIG = [
          ("package", "Package"),
          ("fugr_name", "FG Name"),
          ("descript", "Description"),
+         ("fm_count", "FMs"),
+         ("rfc_fms", "Remote-enabled FMs"),
          ("file", "Source"),
      ],
-     None,
+     "`FMs` and `Remote-enabled FMs` come from the group's XML (`<FUNCTIONS>` / `<REMOTE_CALL>`). "
+     "A group with a remote-enabled FM is an external API surface.",
     ),
     ("fugr_fm.tsv", "function_modules.md", "Function Modules per FG",
      [
@@ -182,7 +257,7 @@ RENDER_CONFIG = [
          ("is_rfc", "RFC?"),
          ("file", "Source"),
      ],
-     "RFC-enabled FMs are external-API touch points and bump the parent FG into 'substantive' scope."
+     _note_fm
     ),
     ("prog.tsv", "programs.md", "Programs",
      [
@@ -206,11 +281,14 @@ RENDER_CONFIG = [
     ("ddls.tsv", "cds.md", "CDS DDL Views",
      [
          ("package", "Package"),
-         ("view_name", "View Name"),
+         ("view_name", "DDL source"),
+         ("entity_name", "CDS entity"),
          ("label", "Label"),
          ("file", "Source"),
      ],
-     None,
+     "`DDL source` is the repository object (the file name); `CDS entity` is the name defined in the "
+     "source, which ABAP code selects from. For a view entity they are the same; for a classic CDS view "
+     "they may differ. A document may be filed under either name.",
     ),
     ("tabl.tsv", "tables.md", "Tables (transparent / pool / cluster)",
      [
@@ -262,26 +340,30 @@ RENDER_CONFIG = [
      [
          ("package", "Package"),
          ("object", "Maintenance Object"),
-         ("descript", "Description"),
+         ("objecttype", "Type"),
+         ("ttext", "Description"),
+         ("cclass", "Auth group"),
+         ("func_group", "Function group"),
+         ("events", "Events"),
          ("file", "Source"),
      ],
-     "**These are NOT authorization objects** -- do not title or cite this page as such. "
-     "abapGit's `TOBJ` is the SAP **table/view maintenance object** (`SOBJ`) -- an `SE54` generated "
-     "maintenance dialog registration, carrying `TDDAT`/`TVDIR` and an authorization GROUP (`CCLASS`), "
-     "very often `&NC&` meaning none. An authorization object serializes as **`SUSO`** "
-     "(`*.suso.xml`) -- look there for the repository's real authorization objects. "
-     "`OBJECTTYPE`: `S` = table maintenance, `V` = view maintenance, `C` = view cluster. "
-     "**A `&NC&` row means anyone with generic table-maintenance rights can edit that table.**"
+     _note_tobj
     ),
     ("tran.tsv", "tcodes.md", "Transaction Codes",
      [
+         ("package", "Package"),
          ("tcode", "T-Code"),
          ("pgmna", "Target Program"),
          ("dypno", "Screen"),
+         ("target_kind", "Kind"),
+         ("target", "Real target"),
          ("ttext", "Description"),
          ("file", "Source"),
      ],
-     None,
+     "`Kind` / `Real target` are derived from `TSTC-PGMNA` and `TSTCP-PARAM`: a T-Code with no "
+     "program is not a dead end. `maintenance-view` -> the view/table (see `maintenance_objects.md`); "
+     "`view-cluster`; `query` -> `<user group>/<query>` (see `sap_queries.md`); `parameter` and "
+     "`variant` -> another T-Code (thin doc pointing at it); `oo` -> `class=>method`.",
     ),
     ("sfpf.tsv", "adobe_forms.md", "Adobe Forms (layouts)",
      [
@@ -414,37 +496,224 @@ RENDER_CONFIG = [
      "Note the source extension is `.dcls.asdcls`, **not** `.dcls.asddls` -- two transposed letters from "
      "the CDS view extension `.ddls.asddls`, and a documented cause of false 'no DCL exists' claims."
     ),
+    ("bdef.tsv", "rap_behaviour_definitions.md", "RAP Behaviour Definitions",
+     [
+         ("package", "Package"),
+         ("bdef_name", "BDEF"),
+         ("for_entity", "For entity"),
+         ("kind", "Kind"),
+         ("operations", "Operations"),
+         ("strict", "Strict"),
+         ("impl_class", "Impl Class"),
+         ("file", "Source"),
+     ],
+     "**The write surface of a RAP application.** `Operations` lists the standard operations the "
+     "definition declares (`create` / `update` / `delete`, including the `use ...` form of a "
+     "projection); actions, determinations and validations are in the source. `unmanaged` means "
+     "custom ABAP writes the data. Satellites of their CDS entity / service -- no documents of their own."
+    ),
+    ("srvb.tsv", "rap_service_bindings.md", "RAP Service Bindings",
+     [
+         ("package", "Package"),
+         ("srvb_name", "Binding"),
+         ("bind_type", "Type"),
+         ("bind_version", "Version"),
+         ("service_name", "Service alias"),
+         ("srvd_name", "Service definition"),
+         ("published", "Published"),
+         ("release_state", "Release"),
+         ("descript", "Description"),
+         ("file", "Source"),
+     ],
+     "**Published OData endpoints that no SEGW artefact mentions** -- the OData surface of a "
+     "repository is the union of this page and `odata_services.md`. `Service alias` is what the URL "
+     "is built from; `Service definition` is the next hop when resolving what the binding exposes. "
+     "One service definition with all its bindings is one application and one document."
+    ),
+    ("srvd.tsv", "rap_service_definitions.md", "RAP Service Definitions",
+     [
+         ("package", "Package"),
+         ("srvd_name", "Service definition"),
+         ("exposes", "Exposes"),
+         ("file", "Source"),
+     ],
+     "Which CDS entities each service definition exposes. Satellite of its binding(s)."
+    ),
+    ("ddlx.tsv", "cds_metadata_extensions.md", "CDS Metadata Extensions",
+     [
+         ("package", "Package"),
+         ("ddlx_name", "Extension"),
+         ("annotates", "Annotates"),
+         ("file", "Source"),
+     ],
+     "UI annotations layered onto a view: they decide which fields a UI shows. Satellite of the "
+     "annotated view -- cite it in that view's document."
+    ),
+    ("suso.tsv", "authorization_objects.md", "Custom Authorization Objects (SUSO)",
+     [
+         ("package", "Package"),
+         ("auth_object", "Authorization object"),
+         ("auth_class", "Class"),
+         ("fields", "Fields"),
+         ("ttext", "Description"),
+         ("file", "Source"),
+     ],
+     "The repository's own authorization vocabulary. It tells you which object a check *should* "
+     "use; without it, 'no check in the code' cannot be told apart from 'the control exists and "
+     "was not used'. Index-only -- cited from section 7 of the objects that check them."
+    ),
+    ("susc.tsv", "authorization_classes.md", "Authorization Object Classes (SUSC)",
+     [
+         ("package", "Package"),
+         ("auth_class", "Class"),
+         ("ttext", "Description"),
+         ("file", "Source"),
+     ],
+     None,
+    ),
+    ("cmod.tsv", "cmod_projects.md", "Customer Enhancement Projects (CMOD)",
+     [
+         ("package", "Package"),
+         ("cmod_name", "Project"),
+         ("status", "Status"),
+         ("descript", "Description"),
+         ("file", "Source"),
+     ],
+     "A CMOD project ACTIVATES SMOD enhancements (customer exits): an inactive project means its "
+     "exit code never runs. A host family, documented under `enhancements/`."
+    ),
+    ("enhc.tsv", "enhancement_composites.md", "Enhancement Composites (ENHC)",
+     [
+         ("package", "Package"),
+         ("enhc_name", "Composite"),
+         ("child_count", "#"),
+         ("children", "Members"),
+         ("descript", "Description"),
+         ("file", "Source"),
+     ],
+     "A composite groups several enhancement implementations under one name and short text. Its "
+     "members are one subject and normally belong in one document (declare them on `**Covers:**`)."
+    ),
+    ("wdcc.tsv", "launchpad_configurations.md", "Web Dynpro / Launchpad Configurations (WDCC)",
+     [
+         ("package", "Package"),
+         ("config_id", "Config ID"),
+         ("config_type", "Type"),
+         ("wda_component", "Component"),
+         ("descript", "Description"),
+         ("file", "Source"),
+     ],
+     "Hash-named on disk. These carry launchpad page and tile configuration -- which transactions "
+     "and apps users can actually launch. A satellite family: search it for the host's name and "
+     "fold the answer into the host's sections 1 and 7."
+    ),
+    ("ttyp.tsv", "table_types.md", "Table Types",
+     [
+         ("package", "Package"),
+         ("ttyp_name", "Table type"),
+         ("rowtype", "Row type"),
+         ("ddtext", "Description"),
+         ("file", "Source"),
+     ],
+     "Minor DDIC -- referenced from using-object docs."
+    ),
 ]
 
+# Pages of HOST families get a Doc column: tsv -> (doc area, name column(s)).
+HOST_PAGES = {
+    "tran.tsv": ("tcodes", ("tcode",)),
+    "prog.tsv": ("programs", ("progname",)),
+    "clas.tsv": ("classes", ("clsname",)),
+    "fugr.tsv": ("function_groups", ("fugr_name",)),
+    "enho.tsv": ("enhancements", ("enh_name",)),
+    "sxci.tsv": ("enhancements", ("sxci_name",)),
+    "enhc.tsv": ("enhancements", ("enhc_name",)),
+    "cmod.tsv": ("enhancements", ("cmod_name",)),
+    "ddls.tsv": ("cds", ("view_name",)),
+    "iwsv.tsv": ("odata", ("external_name", "tech_service_name")),
+    "srvb.tsv": ("odata", ("srvb_name",)),
+    "sicf.tsv": ("sicf", ("icf_altnme", "icf_name")),
+    "sfpf.tsv": ("forms", ("form_name",)),
+    "ssfo.tsv": ("forms", ("form_name",)),
+    "form.tsv": ("forms", ("form_name",)),
+    "aqqu.tsv": ("queries", ("query",)),
+    "smtg.tsv": ("workflow", ("template_id",)),
+    "wapa.tsv": ("bsp", ("app_name",)),
+    "sobj.tsv": ("bor", ("obj_type",)),
+}
 
-def render(tsv_path: Path, out_path: Path, title: str, columns: list[tuple[str, str]], note: str | None) -> int:
+
+def _cell(v: str) -> str:
+    """A value safe inside a markdown table cell."""
+    return v.replace("|", "\\|").replace("\r", " ").replace("\n", " ") if v else ""
+
+
+def _md_link(target: Path, base: Path) -> str:
+    rel = os.path.relpath(target, base).replace("\\", "/")
+    return rel.replace(" ", "%20").replace("#", "%23")
+
+
+def _doc_cell(tsv_name: str, row: dict, cov: dict | None, in_scope: dict, out_dir: Path) -> str:
+    area, cols = HOST_PAGES[tsv_name]
+    name = ""
+    for c in cols:
+        name = common.norm_name(row.get(c))
+        if name:
+            break
+    if not name or cov is None:
+        return ""
+    hit = cov["how"].get((area, name))
+    if hit:
+        kind, path = hit
+        label = {"doc": "doc", "covers": "via Covers"}.get(kind, kind)
+        return f"[{label}]({_md_link(path, out_dir)})"
+    if area == "programs" and (row.get("subc") or "").strip() == "I":
+        return "include (in parent)"
+    return "**MISSING**" if name in in_scope.get(area, ()) else "-"
+
+
+
+def render(tsv_path: Path, out_path: Path, title: str, columns: list[tuple[str, str]], note,
+           cov: dict | None = None, in_scope: dict | None = None) -> int:
     if not tsv_path.exists():
         return -1
-    with tsv_path.open(encoding="utf-8") as f:
+    with tsv_path.open(encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if callable(note):
+        note = note(rows, tsv_path.parent)
+    host = tsv_path.name in HOST_PAGES and cov is not None
     lines = [f"# {title}", ""]
     if note:
         lines += [f"> {note}", ""]
     lines.append(f"**Total:** {len(rows)} rows.")
+    if host:
+        lines.append("")
+        lines.append("`Doc`: link = the document that accounts for the object; **MISSING** = in scope, "
+                     "nothing documents it yet; `-` = out of scope. Regenerated on every run.")
     lines.append("")
     if rows:
-        header = "| " + " | ".join(disp for _, disp in columns) + " |"
-        sep = "|" + "|".join(["---"] * len(columns)) + "|"
-        lines += [header, sep]
+        heads = [disp for _, disp in columns] + (["Doc"] if host else [])
+        lines += ["| " + " | ".join(heads) + " |", "|" + "|".join(["---"] * len(heads)) + "|"]
         for r in rows:
             cells = []
             for key, _ in columns:
-                v = (r.get(key) or "").strip()
+                v = _cell((r.get(key) or "").strip())
                 # Wrap object-name-ish columns in backticks for readability
                 if key in {"icf_name", "icf_altnme", "tech_service_name", "external_name",
                           "bep_service_name", "bep_technical_name", "model_name", "model_identifier",
                           "anno_tech_name", "serv_tech_name", "enh_name", "spot_name", "hook_target",
                           "impl_class", "clsname", "superclass", "intf_name", "fugr_name", "fm_name",
-                          "progname", "include_name", "view_name", "tabname", "domname", "rollname",
-                          "arbgb", "shlpname", "object", "tcode", "pgmna", "file", "badi_def"}:
+                          "progname", "include_name", "view_name", "entity_name", "tabname", "domname", "rollname",
+                          "arbgb", "shlpname", "object", "tcode", "pgmna", "file", "badi_def",
+                          "target", "dpc_class", "mpc_class", "cclass", "func_group", "url",
+                          "bdef_name", "for_entity", "srvb_name", "srvd_name", "service_name",
+                          "ddlx_name", "annotates", "auth_object", "auth_class", "cmod_name",
+                          "enhc_name", "config_id", "ttyp_name", "rowtype"}:
                     v = f"`{v}`" if v else ""
                 cells.append(v)
+            if host:
+                cells.append(_doc_cell(tsv_path.name, r, cov, in_scope or {}, out_path.parent))
             lines.append("| " + " | ".join(cells) + " |")
     else:
         lines.append("*(no rows)*")
@@ -454,10 +723,14 @@ def render(tsv_path: Path, out_path: Path, title: str, columns: list[tuple[str, 
 
 
 def main() -> int:
+    common.safe_stdout()
     ap = argparse.ArgumentParser(description="abap-documentation index renderer.")
     ap.add_argument("--repo-root", default=".", help="Repo root.")
     ap.add_argument("--index", default="docs/_index/raw", help="TSV directory (relative to repo-root).")
     ap.add_argument("--output", default="docs/_index", help="Output directory for rendered markdown (relative to repo-root).")
+    ap.add_argument("--docs", default="docs", help="Docs directory, for the Doc column (relative to repo-root).")
+    ap.add_argument("--namespace", action="append", default=[], metavar="PREFIX",
+                    help="Extra customer namespace, e.g. /ABC/ (repeatable). Z and Y are always in.")
     args = ap.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
@@ -472,9 +745,19 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"Rendering indexes from {index_dir} -> {output_dir}")
 
+    docs_dir = (repo_root / args.docs).resolve()
+    cov = None
+    in_scope: dict = {}
+    if docs_dir.is_dir():
+        cfg = common.load_config(repo_root, docs_dir)
+        ns = common.namespaces(cfg, args.namespace)
+        cov = common.compute_coverage(index_dir, docs_dir, ns, cfg)
+        inv = common.inventory(index_dir, ns, common.sicf_handler_namespaces(cfg))
+        in_scope = {area: set(inv[area]["in_scope"]) for area, _ in common.DOC_AREAS}
+
     n_rendered = 0
     for tsv_name, out_name, title, cols, note in RENDER_CONFIG:
-        n = render(index_dir / tsv_name, output_dir / out_name, title, cols, note)
+        n = render(index_dir / tsv_name, output_dir / out_name, title, cols, note, cov, in_scope)
         if n < 0:
             print(f"  - {out_name}: (no TSV)")
         else:

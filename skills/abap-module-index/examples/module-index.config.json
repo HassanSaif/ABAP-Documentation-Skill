@@ -4,6 +4,9 @@
     "shape of each section once the vocabulary decisions have been made with a human.",
     "Nothing in it describes your estate.",
     "",
+    "In packages.map: a list is a decision, [] is the decision 'no module meaning',",
+    "and null means 'not decided yet' -- which is what `init` writes.",
+    "",
     "Do NOT copy this file. Run `modindex.py init` in your repo and let it detect the",
     "layout, then use this as a reference for what a FINISHED config looks like --",
     "particularly the segment_blacklist, which is always the site-specific part that",
@@ -62,12 +65,14 @@
       "ZFOO_DOCS": ["X_DOCS"],
       "ZFOO_CUSTOMS": ["X_TRADE"],
       "ZFOO_DEV": ["X_TECH"],
-      "ZFOO_BASIS": ["X_TECH"]
+      "ZFOO_BASIS": ["X_TECH"],
+      "ZFOO_COMMON": []
     },
     "excluded": ["ZABAP2XLSX", "ZABAP2XLSX_DEMOS"]
   },
 
   "naming": {
+    "custom_namespaces": [],
     "_comment": "The blacklist is the highest-leverage setting in this file. Every entry here was confirmed from the objects' own short texts: GRP is a shared layer and ENT1/ENT2 are legal entities, IM is 'implementation', RF is the handheld layer (covered by a family rule instead), EXCEL/REST are technical layers.",
     "segment_blacklist": ["GRP", "ENT1", "ENT2", "IM", "PK", "QCM", "REST", "EXCEL", "MIS",
                           "ARC", "DEV", "CST", "RF", "DS", "CDS", "PACK", "MAT"],

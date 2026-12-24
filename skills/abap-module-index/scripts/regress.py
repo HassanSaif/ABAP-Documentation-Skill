@@ -19,7 +19,7 @@ So: two estates, one command, before shipping a rule change.
 
 Usage
     python regress.py --estate <root>=<config> [--estate <root>=<config> ...]
-    python regress.py --estate . = utilities/module-index/module-index.config.json \\
+    python regress.py --estate .=module-index.config.json \\
                       --baseline regression-baseline.json
     python regress.py ... --update-baseline
 
@@ -140,6 +140,11 @@ def main():
             failed = True
         else:
             print("  no gate verdict moved")
+
+    elif args.baseline:
+        print(f"\nNO BASELINE at {args.baseline} -- nothing was compared. Create it "
+              f"with --update-baseline from a run you trust.")
+        failed = True
 
     return 1 if failed else 0
 

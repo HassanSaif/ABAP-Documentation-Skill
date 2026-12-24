@@ -1,49 +1,40 @@
 #!/usr/bin/env python3
 """
-abapGit Inventory Extractor — Phase 1 of the ABAP Documentation methodology.
+abapGit Inventory Extractor -- Phase 1 of the ABAP Documentation methodology.
 
-Walks an abapGit-serialized repository, captures every substantive object family,
-and emits one TSV per family into `docs/_index/raw/`.
+Walks an abapGit-serialized repository, captures every object family, and
+emits one TSV per family into `docs/_index/raw/`.
 
-Critically, every object family that hides its friendly business name behind an
-SAP-generated identifier in the filename has BOTH columns extracted:
-    - filename-derived "on-disk" name
+Every family that hides its friendly business name behind an SAP-generated
+identifier in the filename has BOTH columns extracted:
+    - the filename-derived "on-disk" name
     - the friendly logical name from inside the XML
 
-No third-party dependencies. Runs against any abapGit `<package>/src/` layout.
+Layouts handled (detected, no flag needed -- see abapdoc_common.find_source_roots):
+    - single abapGit repo: `.abapgit.xml` + STARTING_FOLDER, or `src/` at the root
+    - package-per-folder:  `<package>/src/...`
+    - flat export:         object files directly in the root
+
+No third-party dependencies.
 
 Usage:
     python extract.py [--repo-root .] [--output docs/_index/raw]
+                      [--starting-folder /src/] [--strict]
 
-Output:
-    <output>/sicf.tsv      — SICF nodes (ICFALTNME alias; full handler chain)
-    <output>/sush.tsv      — SU22/SU24 authorization defaults (hash-named on disk)
-    <output>/iwsv.tsv      — OData service definitions
-    <output>/iwsg.tsv      — OData service-group registrations
-    <output>/iwmo.tsv      — OData model definitions
-    <output>/iwom.tsv      — OData model assignments
-    <output>/iwvb.tsv      — OData vocabulary bindings
-    <output>/enho.tsv      — Enhancement implementations (with target spot)
-    <output>/sxci.tsv      — Classic BAdI implementations (SXCI); unions with
-                             enho.tsv by name in validate.py, so migrated
-                             BAdIs registered in both families count once
-    <output>/clas.tsv      — Classes (with superclass + DPC/MPC flag)
-    <output>/intf.tsv      — Interfaces
-    <output>/fugr.tsv      — Function groups
-    <output>/fugr_fm.tsv   — Function modules per FG (with RFC flag)
-    <output>/prog.tsv      — Programs (with descript)
-    <output>/incl.tsv      — Include programs
-    <output>/ddls.tsv      — CDS DDL views (with label)
-    <output>/tabl.tsv      — Tables (transparent / pool / cluster)
-    <output>/doma.tsv      — Domains
-    <output>/dtel.tsv      — Data elements
-    <output>/msag.tsv      — Message classes
-    <output>/shlp.tsv      — Search helps
-    <output>/sush.tsv      — Search-help bundles
-    <output>/tobj.tsv      — Auth-object check entries
-    <output>/tran.tsv      — T-Codes (with target program)
-    <output>/summary.tsv   — Counts per family
+    --strict   exit 1 when any file could not be parsed (default: warn, exit 0)
+
+Output (one TSV per family; new columns are only ever appended at the end):
+    tran  prog  incl  clas  intf  fugr  fugr_fm  ddls  dcls         code and entry points
+    enho  enhc  sxci  cmod                                         enhancement families
+    sicf  iwsv  iwsg  iwmo  iwom  iwvb                             HTTP / SEGW OData
+    bdef  srvb  srvd  ddlx                                         RAP
+    sfpf  sfpi  ssfo  form                                         forms
+    pdts  sobj  smtg  aqqu  wapa                                   workflow, BOR, e-mail templates, queries, BSP/UI5
+    sush  suso  susc  tobj  wdcc                                   authorization defaults / objects, maintenance objects, launchpad
+    tabl  doma  dtel  msag  shlp  ttyp                             DDIC (index-only)
+    summary.tsv                                                    counts per family (+ parse_errors)
 """
+from __future__ import annotations
 
 import argparse
 import csv
@@ -52,6 +43,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 from xml.etree import ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import abapdoc_common as common  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -78,15 +72,65 @@ def _findall_any(root: ET.Element, name: str) -> list[ET.Element]:
     return [el for el in root.iter() if _strip_ns(el.tag).upper() == target]
 
 
+PARSE_ERRORS: list[str] = []
+_PARSE_CACHE: dict[str, Optional[ET.Element]] = {}
+
+
 def _parse(path: Path) -> Optional[ET.Element]:
+    """Parse one XML file. A file that cannot be parsed is reported once, counted
+    in PARSE_ERRORS, and summarised at the end of the run -- a dropped file is a
+    missing inventory row, so it must not pass silently."""
+    key = str(path)
+    if key in _PARSE_CACHE:
+        return _PARSE_CACHE[key]
+    root: Optional[ET.Element]
     try:
-        return ET.parse(path).getroot()
+        root = ET.parse(path).getroot()
     except ET.ParseError as e:
         print(f"  ! parse error in {path}: {e}", file=sys.stderr)
-        return None
+        PARSE_ERRORS.append(key)
+        root = None
     except OSError as e:
         print(f"  ! io error in {path}: {e}", file=sys.stderr)
-        return None
+        PARSE_ERRORS.append(key)
+        root = None
+    _PARSE_CACHE[key] = root
+    return root
+
+
+def _file_name(path: Path) -> str:
+    """Object name from a file name: first dotted segment, first whitespace
+    token (some families append a version or hash after spaces), `#ns#` -> `/NS/`."""
+    first = path.name.split(".")[0].split()
+    return common.norm_name(first[0] if first else "")
+
+
+def _read_source(path: Path, limit: int = 0) -> str:
+    try:
+        txt = common.read_text(path)
+    except OSError:
+        return ""
+    return txt[:limit] if limit else txt
+
+
+def _children(root: ET.Element, wrapper: str) -> list[ET.Element]:
+    """Row elements of a serialized table: elements named `wrapper` that have
+    child elements but no child of the same name (i.e. rows, not the table)."""
+    out = []
+    w = wrapper.upper()
+    for el in root.iter():
+        if _strip_ns(el.tag).upper().endswith(w) and len(el):
+            if not any(_strip_ns(c.tag).upper().endswith(w) for c in el):
+                out.append(el)
+    return out
+
+
+def _child_text(el: ET.Element, name: str) -> str:
+    n = name.upper()
+    for c in el:
+        if _strip_ns(c.tag).upper() == n:
+            return (c.text or "").strip()
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +168,7 @@ def extract_sicf(path: Path) -> Optional[dict]:
         "handler": (_handlers(root)[0] if _handlers(root) else ""),
         "handlers": ",".join(_handlers(root)),
         "handler_count": str(len(_handlers(root))),
+        "url": _findtext_any(root, "URL") or "",
     }
 
 
@@ -136,22 +181,26 @@ def extract_bdef(path: Path) -> Optional[dict]:
     owns the authorization decision. A repo can contain a whole modern transactional
     surface that no SEGW artefact mentions.
     """
-    try:
-        txt = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    txt = _read_source(path)
+    if not txt and not path.exists():
         return None
     live = "\n".join(l for l in txt.splitlines() if not l.strip().startswith("//"))
     m = re.search(r"define\s+behavior\s+for\s+([A-Za-z0-9_/]+)", live)
     impl = re.search(r"implementation\s+in\s+class\s+([A-Za-z0-9_/]+)", live)
     return {
-        "bdef_name": path.name.split(".")[0].split(" ")[0].upper(),
+        "bdef_name": _file_name(path),
         "for_entity": (m.group(1).upper() if m else ""),
         "impl_class": (impl.group(1).upper() if impl else ""),
         "kind": ("managed" if re.search(r"\bmanaged\b", live) else
                  "unmanaged" if re.search(r"\bunmanaged\b", live) else
                  "abstract" if re.search(r"\babstract\b", live) else ""),
+        # An operation may carry attributes -- `create ( authorization : global );`,
+        # `update ( features : instance );` -- may be `internal`, and in a projection
+        # BDEF is written `use create;`. Matching only the bare `create;` form
+        # reports an empty write surface for exactly the stricter definitions.
         "operations": ",".join(sorted({o for o in ("create", "update", "delete")
-                                       if re.search(r"^\s*%s\s*;" % o, live, re.M)})),
+                                       if re.search(r"^\s*(?:internal\s+)?(?:use\s+)?%s\s*[;(]" % o,
+                                                    live, re.M | re.I)})),
         "strict": "X" if re.search(r"\bstrict\b", live) else "",
     }
 
@@ -195,12 +244,9 @@ def extract_srvb(path: Path) -> Optional[dict]:
 
 def extract_srvd(path: Path) -> Optional[dict]:
     """RAP service definition -- which CDS entities a binding exposes."""
-    try:
-        txt = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        txt = ""
+    txt = _read_source(path)
     return {
-        "srvd_name": path.name.split(".")[0].split(" ")[0].upper(),
+        "srvd_name": _file_name(path),
         "exposes": ",".join(sorted(set(re.findall(r"expose\s+([A-Za-z0-9_/]+)", txt)))),
     }
 
@@ -211,13 +257,10 @@ def extract_ddlx(path: Path) -> Optional[dict]:
     Behaviour-free but presentation-defining: it decides which fields a Fiori app
     shows. Worth indexing because a view's doc is incomplete without knowing one exists.
     """
-    try:
-        txt = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        txt = ""
+    txt = _read_source(path)
     m = re.search(r"annotate\s+(?:view|entity)\s+([A-Za-z0-9_/]+)", txt)
     return {
-        "ddlx_name": path.name.split(".")[0].split(" ")[0].upper(),
+        "ddlx_name": _file_name(path),
         "annotates": (m.group(1).upper() if m else ""),
     }
 
@@ -297,7 +340,7 @@ def extract_enhc(path: Path) -> Optional[dict]:
     children = [e.text.strip() for e in root.iter()
                 if e.tag.endswith("ENHNAME") and e.text and e.text.strip()]
     return {
-        "enhc_name": path.name.split(".")[0].upper(),
+        "enhc_name": _file_name(path),
         "descript": _findtext_any(root, "SHORTTEXT", "TEXT", "DESCRIPT") or "",
         "child_count": str(len(children)),
         "children": ",".join(children),
@@ -329,7 +372,7 @@ def extract_ttyp(path: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "ttyp_name": _findtext_any(root, "TYPENAME") or path.name.split(".")[0].upper(),
+        "ttyp_name": _findtext_any(root, "TYPENAME") or _file_name(path),
         "rowtype": _findtext_any(root, "ROWTYPE") or "",
         "ddtext": _findtext_any(root, "DDTEXT") or "",
     }
@@ -373,12 +416,14 @@ def extract_sush(path: Path) -> Optional[dict]:
         okflags.append(_findtext_any(item, "OKFLAG") or "")
         proposals.append(_findtext_any(item, "PR_TEXT") or "")
     if not objects:
-        for usobx in _findall_any(root, "USOBX"):
-            obj = _findtext_any(usobx, "OBJECT") or ""
+        # <USOBX> names both the table and each row in it. Take the rows only;
+        # reading the wrapper as well counts the first row twice.
+        for usobx in _children(root, "USOBX"):
+            obj = _child_text(usobx, "OBJECT")
             if obj:
                 objects.append(obj)
-                okflags.append(_findtext_any(usobx, "OKFLAG") or "")
-                proposals.append("")
+                okflags.append(_child_text(usobx, "OKFLAG"))
+                proposals.append(_child_text(usobx, "PR_TEXT"))
     return {
         "sush_hash": _findtext_any(root, "NAME") or "",
         "display_name": display,
@@ -390,36 +435,69 @@ def extract_sush(path: Path) -> Optional[dict]:
     }
 
 
+def _row(root: ET.Element, table_suffix: str) -> Optional[ET.Element]:
+    rows = _children(root, table_suffix)
+    return rows[0] if rows else None
+
+
 def extract_iwsv(path: Path) -> Optional[dict]:
+    """SEGW service registration. abapGit writes the header as table
+    /IWBEP/I_MGW_SRH with TECHNICAL_NAME / VERSION / EXTERNAL_NAME / CLASS_NAME
+    (the data provider class). Older field names are kept as fallbacks."""
     root = _parse(path)
     if root is None:
         return None
+    srh = _row(root, "I_MGW_SRH")
+    get = (lambda n: _child_text(srh, n)) if srh is not None else (lambda n: "")
     return {
-        "tech_service_name": _findtext_any(root, "TECH_SERVICE_NAME", "SERVICE_NAME") or "",
-        "external_name": _findtext_any(root, "EXTERNAL_NAME") or "",
-        "version": _findtext_any(root, "TECH_SERVICE_VERSION", "SERVICE_VERSION") or "",
+        "tech_service_name": get("TECHNICAL_NAME")
+                             or _findtext_any(root, "TECH_SERVICE_NAME", "SERVICE_NAME") or "",
+        "external_name": get("EXTERNAL_NAME") or _findtext_any(root, "EXTERNAL_NAME") or "",
+        "version": get("VERSION")
+                   or _findtext_any(root, "TECH_SERVICE_VERSION", "SERVICE_VERSION") or "",
+        "dpc_class": get("CLASS_NAME"),
     }
 
 
 def extract_iwsg(path: Path) -> Optional[dict]:
+    """Service-group registration. The BEP_SVC_* values are NAME/VALUE rows of
+    table /IWFND/I_MED_SIN, not elements of their own; the header row
+    (/IWFND/I_MED_SRH) carries SERVICE_NAME / SERVICE_VERSION."""
     root = _parse(path)
     if root is None:
         return None
+    pairs = {}
+    for row in _children(root, "I_MED_SIN"):
+        name = _child_text(row, "NAME").upper()
+        if name and name not in pairs:
+            pairs[name] = _child_text(row, "VALUE")
+    srh = _row(root, "I_MED_SRH")
+    get = (lambda n: _child_text(srh, n)) if srh is not None else (lambda n: "")
     return {
-        "bep_service_name": _findtext_any(root, "BEP_SVC_SERVICE_NAME") or "",
-        "bep_technical_name": _findtext_any(root, "BEP_SVC_TECHNICAL_NAME") or "",
-        "service_version": _findtext_any(root, "SERVICE_VERSION") or "",
+        "bep_service_name": pairs.get("BEP_SVC_SERVICE_NAME")
+                            or _findtext_any(root, "BEP_SVC_SERVICE_NAME")
+                            or get("SERVICE_NAME"),
+        "bep_technical_name": pairs.get("BEP_SVC_TECHNICAL_NAME")
+                              or _findtext_any(root, "BEP_SVC_TECHNICAL_NAME")
+                              or get("OBJECT_NAME"),
+        "service_version": get("SERVICE_VERSION") or _findtext_any(root, "SERVICE_VERSION") or "",
     }
 
 
 def extract_iwmo(path: Path) -> Optional[dict]:
+    """Model definition: table /IWBEP/I_MGW_OHD with TECHNICAL_NAME / VERSION /
+    CLASS_NAME (the model provider class)."""
     root = _parse(path)
     if root is None:
         return None
+    ohd = _row(root, "I_MGW_OHD")
+    get = (lambda n: _child_text(ohd, n)) if ohd is not None else (lambda n: "")
     return {
-        "model_name": _findtext_any(root, "MODEL_NAME", "TECH_MODEL_NAME") or "",
+        "model_name": get("TECHNICAL_NAME")
+                      or _findtext_any(root, "MODEL_NAME", "TECH_MODEL_NAME") or "",
         "external_name": _findtext_any(root, "EXTERNAL_NAME") or "",
-        "version": _findtext_any(root, "MODEL_VERSION") or "",
+        "version": get("VERSION") or _findtext_any(root, "MODEL_VERSION") or "",
+        "mpc_class": get("CLASS_NAME"),
     }
 
 
@@ -445,22 +523,36 @@ def extract_iwvb(path: Path) -> Optional[dict]:
 
 
 def extract_enho(path: Path) -> Optional[dict]:
+    """Enhancement implementation.
+
+    The fields abapGit writes depend on <TOOL>:
+      HOOK_IMPL  <ORIGINAL_OBJECT> (ORG_OBJ_TYPE / ORG_OBJ_NAME / ORG_MAIN_TYPE /
+                 ORG_MAIN_NAME / PROGRAMNAME) = what is enhanced; each
+                 <ENH_HOOK_IMPL> may name a <SPOTNAME>
+      BADI_IMPL  <SPOT_NAME>, and per implementation <BADI_NAME>, <IMPL_NAME>,
+                 <IMPL_CLASS>
+      CLASENH    <CLASS> = the enhanced class
+    The implementation's own name is the file name. Older / alternative field
+    names are kept as fallbacks so an unusual serializer version still fills
+    the columns.
+    """
     root = _parse(path)
     if root is None:
         return None
     return {
-        "enh_name": _findtext_any(root, "ENHNAME", "ENH_NAME") or path.stem.split(".")[0].upper(),
-        "enh_type": _findtext_any(root, "ENHTYPE", "ENH_TYPE") or "",
-        "badi_def": _findtext_any(root, "BADI_DEF") or "",
-        "spot_name": _findtext_any(root, "SPOT_NAME", "ENHSPOT_NAME") or "",
-        "hook_target": _findtext_any(root, "TGTNAME", "HOOK_TARGET") or "",
+        "enh_name": _findtext_any(root, "ENHNAME", "ENH_NAME") or _file_name(path),
+        "enh_type": _findtext_any(root, "TOOL", "ENHTYPE", "ENH_TYPE") or "",
+        "badi_def": _findtext_any(root, "BADI_NAME", "BADI_DEF") or "",
+        "spot_name": _findtext_any(root, "SPOT_NAME", "SPOTNAME", "ENHSPOT_NAME") or "",
+        "hook_target": _findtext_any(root, "ORG_MAIN_NAME", "ORG_OBJ_NAME", "TGTNAME",
+                                     "HOOK_TARGET", "CLASS") or "",
         "impl_class": _findtext_any(root, "IMPL_CLASS", "CLASS_NAME") or "",
         # Migrated classic BAdI: names the SXCI implementation this ENHO
-        # supersedes. THE TWO NAMES OFTEN DIFFER -- e.g. ENHO
-        # ZXX_ORDER_UPDATE_CHECK carries MIG_BADI_IMPL = ZXX_ORDER_RELEASE.
-        # Deduplicating the enho/sxci union on name alone therefore misses
-        # most of the twins; dedupe on this column.
+        # supersedes. The two names often differ, so the enho/sxci union must be
+        # de-duplicated on this column, never on the name.
         "mig_badi_impl": _findtext_any(root, "MIG_BADI_IMPL") or "",
+        "target_type": _findtext_any(root, "ORG_MAIN_TYPE", "ORG_OBJ_TYPE") or "",
+        "descript": _findtext_any(root, "SHORTTEXT") or "",
     }
 
 
@@ -479,7 +571,7 @@ def extract_sxci(path: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "sxci_name": _findtext_any(root, "IMP_NAME") or path.stem.split(".")[0].upper(),
+        "sxci_name": _findtext_any(root, "IMP_NAME") or _file_name(path),
         "exit_name": _findtext_any(root, "EXIT_NAME") or "",
         "impl_class": _findtext_any(root, "IMP_CLASS") or "",
         "inter_name": _findtext_any(root, "INTER_NAME") or "",
@@ -487,22 +579,30 @@ def extract_sxci(path: Path) -> Optional[dict]:
     }
 
 
+_INHERIT_RE = re.compile(
+    r"\bclass\s+[\w/]+\s+definition\b[^.]*?\binheriting\s+from\s+([\w/]+)",
+    re.IGNORECASE | re.DOTALL)
+
+
 def extract_clas(path_xml: Path) -> Optional[dict]:
     root = _parse(path_xml)
     if root is None:
         return None
-    clsname = _findtext_any(root, "CLSNAME") or path_xml.stem.split(".")[0].upper()
+    clsname = _findtext_any(root, "CLSNAME") or _file_name(path_xml)
+    # The class XML (VSEOCLASS) does not carry the superclass; it is only in the
+    # source, `CLASS x DEFINITION ... INHERITING FROM y`.
     superclass = _findtext_any(root, "REFCLSNAME") or ""
+    if not superclass:
+        src = path_xml.with_name(path_xml.name[: -len(".xml")] + ".abap")
+        if src.exists():
+            m = _INHERIT_RE.search(_read_source(src, 20000))
+            if m:
+                superclass = m.group(1).upper()
     descript = _findtext_any(root, "DESCRIPT") or ""
-    # Heuristic: DPC / MPC BASE classes (auto-generated by Gateway).
-    #
-    # Match ONLY the base classes. A regex like r"_(DPC|MPC)(_EXT)?$" also
-    # matches the _EXT classes, and validate.py uses this flag to put them OUT
-    # OF SCOPE as generated. But *_DPC_EXT / *_MPC_EXT are the hand-written
-    # extension classes: they are exactly where all custom Gateway logic lives
-    # -- often thousands of lines carrying real defects. Flagged as generated,
-    # such a class can never be reported as a coverage gap, and the doc written
-    # for it is reported as an orphan.
+    # Generated Gateway BASE classes only (*_DPC, *_MPC). The *_DPC_EXT /
+    # *_MPC_EXT classes are the hand-written extension classes -- that is where
+    # all custom Gateway logic lives -- so they must never be flagged as
+    # generated: the flag puts a class out of documentation scope.
     is_dpc_mpc = bool(re.search(r"_(DPC|MPC)$", clsname))
     return {
         "clsname": clsname,
@@ -517,115 +617,153 @@ def extract_intf(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "intf_name": _findtext_any(root, "CLSNAME") or path_xml.stem.split(".")[0].upper(),
+        "intf_name": _findtext_any(root, "CLSNAME") or _file_name(path_xml),
         "descript": _findtext_any(root, "DESCRIPT") or "",
     }
+
+
+def fugr_functions(path_xml: Path) -> dict[str, str]:
+    """{FUNCNAME: REMOTE_CALL} from a function group's XML.
+
+    This is the authority for two questions: which members of the group are
+    function modules (the group's includes are serialized under the same
+    `<grp>.fugr.<member>.abap` file shape), and which of them are remote-enabled.
+    The RFC flag is `<REMOTE_CALL>` on the function's row (`R` = remote-enabled);
+    the function's source file does not carry it.
+    """
+    root = _parse(path_xml)
+    out: dict[str, str] = {}
+    if root is None:
+        return out
+    for el in root.iter():
+        if _strip_ns(el.tag).upper() != "FUNCTIONS":
+            continue
+        for item in el:
+            name = _child_text(item, "FUNCNAME").upper()
+            if name:
+                out[name] = _child_text(item, "REMOTE_CALL").upper()
+    return out
 
 
 def extract_fugr(path_xml: Path) -> Optional[dict]:
     root = _parse(path_xml)
     if root is None:
         return None
+    funcs = fugr_functions(path_xml)
+    rfc = sorted(n for n, flag in funcs.items() if flag)
     return {
-        "fugr_name": _findtext_any(root, "AREA") or path_xml.stem.split(".")[0].upper(),
-        "descript": _findtext_any(root, "AREAT", "DESCRIPT") or "",
+        "fugr_name": _findtext_any(root, "AREA") or _file_name(path_xml),
+        "descript": _findtext_any(root, "AREAT") or "",
+        "fm_count": str(len(funcs)),
+        "rfc_fms": ",".join(rfc),
     }
 
 
-_RFC_RE = re.compile(r"^\s*\*?#?.*REMOTE-ENABLED", re.IGNORECASE | re.MULTILINE)
+# Fallback only, for a group whose XML is missing: a comment in the source.
+_RFC_RE = re.compile(r"^\s*\*.*REMOTE-ENABLED", re.IGNORECASE | re.MULTILINE)
 
 
 def extract_fugr_fm(fm_abap: Path) -> Optional[dict]:
-    """Detect RFC-enabled FMs by scanning the FM's .abap file head."""
-    try:
-        head = fm_abap.read_text(encoding="utf-8", errors="replace")[:4096]
-    except OSError:
+    """One `<grp>.fugr.<member>.abap` file. The member name is the LAST
+    dot-component of the stem."""
+    if not fm_abap.exists():
         return None
-    # `<grp>.fugr.<member>.abap` -> stem is `<grp>.fugr.<member>`, so the member
-    # is the LAST dot-component. split(".", 1) takes the *first* split and
-    # leaves every row prefixed "FUGR.", which makes this column useless for
-    # any lookup by function-module name.
+    head = _read_source(fm_abap, 4096)
     fm_name = fm_abap.stem.rsplit(".", 1)[-1] if "." in fm_abap.stem else fm_abap.stem
     return {
-        "fm_name": fm_name.upper(),
+        "fm_name": common.norm_name(fm_name),
         "is_rfc": "X" if _RFC_RE.search(head) else "",
     }
 
 
-def classify_fugr_member(fugr_name: str, member: str) -> str:
+def classify_fugr_member(fugr_name: str, member: str, funcs: Optional[dict] = None) -> str:
     """Is this *.fugr.<member>.abap a function module, or an include?
 
-    abapGit serializes a function group's INCLUDES into the same
-    `<grp>.fugr.<member>.abap` filename shape as its function modules, so a
-    naive row count over fugr_fm.tsv over-states the number of function
-    modules -- a group can easily show half again as many rows as it has
-    function modules.
+    abapGit serializes a function group's INCLUDES into the same file shape as
+    its function modules, so a plain row count over fugr_fm.tsv over-states the
+    number of function modules. When the group's XML is available its
+    <FUNCNAME> list decides; the name rules below are the fallback.
 
-    Four kinds. The authority for "is this a function module" is the group's
-    own <FUNCNAME> list in <grp>.fugr.xml; this classification is designed to
-    reproduce it exactly (check it against <FUNCNAME> on a new repo):
       FUNC          a hand-written function module
       FUNC_GEN      a GENERATED table/view-maintenance function module
-                    -- TABLEPROC_/TABLEFRAME_/VIEWPROC_/VIEWFRAME_. All four
-                    prefixes appear in <FUNCNAME>, so all four are function
-                    modules despite "FRAME" sounding like an include.
-      INCL_GEN      the group's own generated shell -- SAPL<GRP>, L<GRP>TOP,
-                    L<GRP>U01, L<GRP>F01 ...
+                    (TABLEPROC_/TABLEFRAME_/VIEWPROC_/VIEWFRAME_)
+      INCL_GEN      one of the group's own includes -- SAPL<GRP>, L<GRP>TOP,
+                    L<GRP>U01, L<GRP>F01 ... (F/O/I includes hold hand-written
+                    routines; "GEN" refers to the generated name, not the content)
       INCL_FOREIGN  an include that belongs to a DIFFERENT (usually SAP
-                    standard) function group, pulled in by an INCLUDE
-                    statement and serialized here as though it were ours
-                    (e.g. SAP's LCOKO* includes inside a custom PP group,
-                    byte-identical to SAP's own). These inflate any "lines
-                    of custom code" figure.
+                    standard) function group, pulled in by an INCLUDE statement
+                    and serialized here. These inflate any "lines of custom
+                    code" figure.
     """
     g = (fugr_name or "").upper()
     m = (member or "").upper()
+    gen = m.startswith(("TABLEFRAME_", "TABLEPROC_", "VIEWFRAME_", "VIEWPROC_"))
+    if funcs:
+        if m in funcs:
+            return "FUNC_GEN" if gen else "FUNC"
+        if m == "SAPL" + g or (g and m.startswith("L" + g)):
+            return "INCL_GEN"
+        return "INCL_FOREIGN"
     if m == "SAPL" + g or (g and m.startswith("L" + g)):
         return "INCL_GEN"
-    if m.startswith(("TABLEFRAME_", "TABLEPROC_", "VIEWFRAME_", "VIEWPROC_")):
+    if gen:
         return "FUNC_GEN"
-    if m.startswith("SAPL") or (m.startswith("L") and not m.startswith(("Z", "Y"))):
+    if m.startswith("SAPL") or m.startswith("L"):
         return "INCL_FOREIGN"
     return "FUNC"
+
+
+def _program_title(root: ET.Element) -> str:
+    """A program's title is text-pool entry ID = R (`<TPOOL><item><ID>R</ID>
+    <ENTRY>...`). There is no description field in PROGDIR; the first <DESCRIPT>
+    in a program file is a screen's description, not the program's."""
+    for el in root.iter():
+        if _strip_ns(el.tag).upper() == "TPOOL":
+            for item in el:
+                if _child_text(item, "ID").upper() == "R":
+                    return _child_text(item, "ENTRY")
+            break
+    return ""
 
 
 def extract_prog(path_xml: Path) -> Optional[dict]:
     root = _parse(path_xml)
     if root is None:
         return None
-    progname = _findtext_any(root, "NAME", "PROGNAME") or path_xml.stem.split(".")[0].upper()
+    progname = _findtext_any(root, "NAME", "PROGNAME") or _file_name(path_xml)
     return {
         "progname": progname,
-        "descript": _findtext_any(root, "DESCRIPT", "TEXT") or "",
+        "descript": _program_title(root),
         "subc": _findtext_any(root, "SUBC") or "",  # 1=executable, I=include, M=module-pool, S=subroutine-pool
     }
 
 
 def extract_ddls(path: Path) -> Optional[dict]:
-    """Pull view name + label from .asddls (annotation-driven, not XML)."""
-    try:
-        head = path.read_text(encoding="utf-8", errors="replace")[:4096]
-    except OSError:
+    """DDL source: its name, the CDS entity it defines, and the label.
+
+    `view_name` is the DDL source name -- the repository object (R3TR DDLS), i.e.
+    the file name. `entity_name` is the name after `define view [entity]` in the
+    source; for a classic CDS view the two may differ, and ABAP code selects from
+    the entity name. Docs may be filed under either.
+    """
+    if not path.exists():
         return None
-    name = ""
-    # `DEFINE VIEW ENTITY <name>` is the modern syntax. Without `entity` in the
-    # optional group the regex captures the KEYWORD as the view name, so every
-    # view-entity source lands in the index as "ENTITY" and is unfindable by
-    # name. Also handle `EXTEND VIEW [ENTITY] <name>`,
-    # which is an enhancement of an SAP view rather than a view of its own.
+    head = _read_source(path, 8192)
+    head = re.sub(r"(?m)^\s*(//|--).*$", "", head)          # drop comment lines
+    # `DEFINE VIEW ENTITY <name>` is the modern syntax; `entity` must be in the
+    # optional group or the keyword itself is captured as the view name. Also
+    # handles `EXTEND VIEW [ENTITY] <name>` (an enhancement of another view).
     m = re.search(
-        r"(?:define|extend)\s+(?:root\s+)?(?:abstract\s+)?"
+        r"\b(?:define|extend)\s+(?:root\s+)?(?:abstract\s+)?"
         r"(?:view|hierarchy)\s+(?:entity\s+)?(\w+)",
         head, re.IGNORECASE)
-    if m and m.group(1).upper() != "ENTITY":
-        name = m.group(1).upper()
-    else:
-        name = path.stem.split(".")[0].upper()
+    name = _file_name(path)
+    entity = m.group(1).upper() if m and m.group(1).upper() != "ENTITY" else name
     label = ""
     m = re.search(r"@EndUserText\.label\s*:\s*'([^']+)'", head)
     if m:
         label = m.group(1)
-    return {"view_name": name, "label": label}
+    return {"view_name": name, "label": label, "entity_name": entity}
 
 
 def extract_tabl(path_xml: Path) -> Optional[dict]:
@@ -633,7 +771,7 @@ def extract_tabl(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "tabname": _findtext_any(root, "TABNAME") or path_xml.stem.split(".")[0].upper(),
+        "tabname": _findtext_any(root, "TABNAME") or _file_name(path_xml),
         "ddtext": _findtext_any(root, "DDTEXT") or "",
         "tabclass": _findtext_any(root, "TABCLASS") or "",  # TRANSP/POOL/CLUSTER
     }
@@ -644,7 +782,7 @@ def extract_doma(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "domname": _findtext_any(root, "DOMNAME") or path_xml.stem.split(".")[0].upper(),
+        "domname": _findtext_any(root, "DOMNAME") or _file_name(path_xml),
         "ddtext": _findtext_any(root, "DDTEXT") or "",
     }
 
@@ -654,7 +792,7 @@ def extract_dtel(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "rollname": _findtext_any(root, "ROLLNAME") or path_xml.stem.split(".")[0].upper(),
+        "rollname": _findtext_any(root, "ROLLNAME") or _file_name(path_xml),
         "ddtext": _findtext_any(root, "DDTEXT") or "",
     }
 
@@ -664,7 +802,7 @@ def extract_msag(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "arbgb": _findtext_any(root, "ARBGB") or path_xml.stem.split(".")[0].upper(),
+        "arbgb": _findtext_any(root, "ARBGB") or _file_name(path_xml),
         "stext": _findtext_any(root, "STEXT", "DDTEXT") or "",
     }
 
@@ -674,30 +812,100 @@ def extract_shlp(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "shlpname": _findtext_any(root, "SHLPNAME") or path_xml.stem.split(".")[0].upper(),
+        "shlpname": _findtext_any(root, "SHLPNAME") or _file_name(path_xml),
         "ddtext": _findtext_any(root, "DDTEXT") or "",
     }
 
 
 def extract_tobj(path_xml: Path) -> Optional[dict]:
+    """Table / view MAINTENANCE object (not an authorization object -- those
+    serialize as SUSO).
+
+    <OBJH> OBJECTNAME + OBJECTTYPE (S table, V view, C view cluster), <OBJT>
+    DDTEXT, <TDDAT> CCLASS = the table authorization class (`&NC&` = not
+    classified), <TVDIR> AREA = the maintenance function group, <TVIMF> = the
+    wired maintenance events (EVENT + FORMNAME).
+    """
     root = _parse(path_xml)
     if root is None:
         return None
+    events = []
+    for row in _children(root, "TVIMF"):
+        ev, form = _child_text(row, "EVENT"), _child_text(row, "FORMNAME")
+        if ev or form:
+            events.append(f"{ev}:{form}")
     return {
-        "object": _findtext_any(root, "OBJECT") or path_xml.stem.split(".")[0].upper(),
-        "ttext": _findtext_any(root, "TTEXT", "STEXT") or "",
+        "object": _findtext_any(root, "OBJECTNAME", "OBJECT") or _file_name(path_xml),
+        "ttext": _findtext_any(root, "DDTEXT", "TTEXT", "STEXT") or "",
+        "objecttype": _findtext_any(root, "OBJECTTYPE") or "",
+        "cclass": _findtext_any(root, "CCLASS") or "",
+        "func_group": _findtext_any(root, "AREA") or "",
+        "events": ",".join(events),
     }
+
+
+_PARAM_KV_RE = re.compile(r"([A-Za-z0-9_\-/]+)\s*=\s*([^;\\]*)")
+
+
+def classify_tran_param(pgmna: str, param: str) -> tuple[str, str]:
+    """(target_kind, target) for a transaction, from TSTC-PGMNA and TSTCP-PARAM.
+
+      program           PGMNA set, no PARAM          -> the program
+      maintenance-view  /*SM30 VIEWNAME=<v>;...      -> the view / table
+      view-cluster      /*SM34 VIEWCLUSTER=<vc>;     -> the cluster
+      query             /*START_REPORT ...REPORTTYPE=AQ;...  -> <user group>/<query>
+      report            /*START_REPORT ... (other)   -> the report
+      parameter         /*<TCODE> field=value;... or /N<TCODE> ...  -> the target T-Code
+      variant           @@<TCODE> <variant>          -> the target T-Code
+      oo                \\CLASS=<class>\\METHOD=<m>   -> <class>=><method>
+    """
+    p = (param or "").strip()
+    pg = (pgmna or "").strip()
+    if not p:
+        return ("program", pg.upper()) if pg else ("", "")
+    kv = {k.upper(): v.strip().split()[0].upper() if v.strip() else ""
+          for k, v in _PARAM_KV_RE.findall(p)}
+    up = p.upper()
+    cls = kv.get("CLASS") or kv.get("CLASSNAME")
+    if cls and ("METHOD" in kv or up.startswith("\\")):
+        return "oo", cls + ("=>" + kv["METHOD"] if kv.get("METHOD") else "")
+    if up.startswith("@@"):
+        return "variant", up[2:].split()[0] if up[2:].split() else ""
+    if up.startswith(("/*", "/N")):
+        target = up[2:].split()[0] if up[2:].split() else ""
+        if target in ("SM30", "SM31"):
+            return "maintenance-view", kv.get("VIEWNAME", "")
+        if target == "SM34":
+            return "view-cluster", kv.get("VIEWCLUSTER", "")
+        if target == "START_REPORT":
+            rtype = kv.get("D_SREPOVARI-REPORTTYPE", "")
+            if rtype == "AQ":
+                group = kv.get("D_SREPOVARI-REPORT", "")
+                query = kv.get("D_SREPOVARI-EXTDREPORT", "")
+                return "query", "/".join(x for x in (group, query) if x)
+            return "report", kv.get("D_SREPOVARI-REPORT", "")
+        return "parameter", target
+    return ("program", pg.upper()) if pg else ("other", "")
 
 
 def extract_tran(path_xml: Path) -> Optional[dict]:
     root = _parse(path_xml)
     if root is None:
         return None
+    pgmna = _findtext_any(root, "PGMNA", "PROGRAM") or ""
+    param = _findtext_any(root, "PARAM") or ""
+    kind, target = classify_tran_param(pgmna, param)
     return {
-        "tcode": _findtext_any(root, "TCODE") or path_xml.stem.split(".")[0].upper(),
+        "tcode": _findtext_any(root, "TCODE") or _file_name(path_xml),
         "ttext": _findtext_any(root, "TTEXT") or "",
-        "pgmna": _findtext_any(root, "PGMNA", "PROGRAM") or "",
+        "pgmna": pgmna,
         "dypno": _findtext_any(root, "DYPNO") or "",
+        # A transaction with an empty PGMNA is not a dead end: its real target is
+        # in TSTCP-PARAM. Without these columns every maintenance, query, variant
+        # and parameter transaction shows an empty target in the index.
+        "param": param,
+        "target_kind": kind,
+        "target": target,
     }
 
 
@@ -707,7 +915,7 @@ def extract_sfpf(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "form_name": path_xml.stem.split(".")[0].upper(),
+        "form_name": _file_name(path_xml),
         "interface": _findtext_any(root, "INTERFACE") or "",
         "text": _findtext_any(root, "TEXT") or "",
     }
@@ -719,7 +927,7 @@ def extract_sfpi(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "interface_name": path_xml.stem.split(".")[0].upper(),
+        "interface_name": _file_name(path_xml),
         "text": _findtext_any(root, "TEXT") or "",
     }
 
@@ -730,7 +938,7 @@ def extract_ssfo(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "form_name": _findtext_any(root, "FORMNAME") or path_xml.stem.split(".")[0].upper(),
+        "form_name": _findtext_any(root, "FORMNAME") or _file_name(path_xml),
         "interface": _findtext_any(root, "INTERFACE") or "",
         "caption": _findtext_any(root, "CAPTION") or "",
     }
@@ -742,7 +950,7 @@ def extract_form(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "form_name": _findtext_any(root, "TDFORM") or path_xml.stem.split(".")[0].upper(),
+        "form_name": _findtext_any(root, "TDFORM") or _file_name(path_xml),
         "orig_lang": _findtext_any(root, "TDOSPRAS") or "",
         "text": _findtext_any(root, "TDTEXT") or "",
     }
@@ -756,7 +964,7 @@ def extract_pdts(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     otype = _findtext_any(root, "OTYPE") or "TS"
-    objid = _findtext_any(root, "OBJID") or path_xml.stem.split(".")[0]
+    objid = _findtext_any(root, "OBJID") or path_xml.name.split(".")[0]
     return {
         "task_id": f"{otype}{objid}",
         "short_text": _findtext_any(root, "SHORT_TEXT") or "",
@@ -777,9 +985,8 @@ def extract_dcls(path_xml: Path) -> Optional[dict]:
     Two traps this extractor exists to remove:
       1. The source extension is `.dcls.asdcls`, NOT `.dcls.asddls` -- two
          transposed letters from the CDS *view* extension `.ddls.asddls`.
-         Searching for the view extension returns a false zero, and that has
-         already produced published "no DCL exists anywhere" claims that were
-         wrong.
+         Searching for the view extension returns a false zero, i.e. a
+         wrong "no DCL exists anywhere" claim.
       2. The XML carries only the name and label. The fact that matters --
          which view the role actually grants on -- lives in the .asdcls source,
          so read the sibling file for it.
@@ -791,12 +998,12 @@ def extract_dcls(path_xml: Path) -> Optional[dict]:
     grants = ""
     if src.exists():
         try:
-            text = src.read_text(encoding="utf-8", errors="replace")
+            text = common.read_text(src)
             grants = ";".join(sorted({m.group(1).upper() for m in _DCL_GRANT_RE.finditer(text)}))
         except OSError:
             grants = ""
     return {
-        "dcl_name": _findtext_any(root, "DCLNAME") or path_xml.stem.split(".")[0].upper(),
+        "dcl_name": _findtext_any(root, "DCLNAME") or _file_name(path_xml),
         "grants_on": grants,
         "ddtext": _findtext_any(root, "DDTEXT") or "",
     }
@@ -830,7 +1037,7 @@ def extract_sobj(path_xml: Path) -> Optional[dict]:
                 if _strip_ns(ch.tag).upper() == "PARENT" and (ch.text or "").strip():
                     parent = ch.text.strip()
     return {
-        "obj_type": _findtext_any(root, "OBJTYPE", "NAME") or path_xml.stem.split(".")[0].upper(),
+        "obj_type": _findtext_any(root, "OBJTYPE", "NAME") or _file_name(path_xml),
         "program": _findtext_any(root, "PROGNAME") or "",
         "parent": parent,
         "kind": ("subtype of " + parent) if parent else "stand-alone (no supertype)",
@@ -847,7 +1054,7 @@ def extract_smtg(path_xml: Path) -> Optional[dict]:
     """E-mail template (S/4HANA "Maintain Email Templates") -- a HOST family.
 
     The template ID lives in <HEADER><ID> and may contain SPACES and HYPHENS
-    (`ZZ1_PO APPROVAL`); the filename keeps only the part before the first
+    (`ZZ1_XX APPROVAL`); the filename keeps only the part before the first
     space, so never key a template by its filename. <CDS_VIEW> is the data
     source the placeholders are read from; <PARENT_ID> is the SAP template it
     was copied from -- the process it belongs to.
@@ -856,7 +1063,7 @@ def extract_smtg(path_xml: Path) -> Optional[dict]:
     if root is None:
         return None
     return {
-        "template_id": _findtext_any(root, "ID") or path_xml.name.split(".")[0].upper(),
+        "template_id": _findtext_any(root, "ID") or _file_name(path_xml),
         "cds_view": _findtext_any(root, "CDS_VIEW") or "",
         "parent_id": _findtext_any(root, "PARENT_ID", "ORIGINAL_ID") or "",
         "name": _findtext_any(root, "NAME") or "",
@@ -905,13 +1112,13 @@ def extract_wapa(path_xml: Path) -> Optional[dict]:
         return None
     pages = [(_strip_ns(el.tag), (el.text or "").strip()) for el in root.iter()
              if _strip_ns(el.tag).upper() == "PAGEKEY"]
-    app = _findtext_any(root, "APPLNAME") or path_xml.name.split(".")[0].upper()
+    app = _findtext_any(root, "APPLNAME") or _file_name(path_xml)
     app_id, services = "", []
     man = path_xml.with_name(path_xml.name.split(".")[0] + ".wapa.manifest.json")
     if man.exists():
         try:
             import json
-            j = json.loads(man.read_text(encoding="utf-8-sig", errors="replace"))
+            j = json.loads(common.read_text(man))
             app_id = ((j.get("sap.app") or {}).get("id") or "")
             for ds in ((j.get("sap.app") or {}).get("dataSources") or {}).values():
                 uri = (ds or {}).get("uri") or ""
@@ -937,19 +1144,20 @@ def extract_wapa(path_xml: Path) -> Optional[dict]:
 FAMILIES = [
     ("*.sicf.xml", extract_sicf, "sicf.tsv",
      ["package", "icf_name", "icf_altnme", "handler", "handlers", "handler_count",
-      "icf_docu", "file"]),
+      "icf_docu", "file", "url"]),
     ("*.iwsv.xml", extract_iwsv, "iwsv.tsv",
-     ["package", "tech_service_name", "external_name", "version", "file"]),
+     ["package", "tech_service_name", "external_name", "version", "file", "dpc_class"]),
     ("*.iwsg.xml", extract_iwsg, "iwsg.tsv",
      ["package", "bep_service_name", "bep_technical_name", "service_version", "file"]),
     ("*.iwmo.xml", extract_iwmo, "iwmo.tsv",
-     ["package", "model_name", "external_name", "version", "file"]),
+     ["package", "model_name", "external_name", "version", "file", "mpc_class"]),
     ("*.iwom.xml", extract_iwom, "iwom.tsv",
      ["package", "model_identifier", "external_name", "sap_system", "file"]),
     ("*.iwvb.xml", extract_iwvb, "iwvb.tsv",
      ["package", "anno_tech_name", "serv_tech_name", "file"]),
     ("*.enho.xml", extract_enho, "enho.tsv",
-     ["package", "enh_name", "enh_type", "badi_def", "spot_name", "hook_target", "impl_class", "mig_badi_impl", "file"]),
+     ["package", "enh_name", "enh_type", "badi_def", "spot_name", "hook_target", "impl_class", "mig_badi_impl", "file",
+      "target_type", "descript"]),
     ("*.enhc.xml", extract_enhc, "enhc.tsv",
      ["package", "enhc_name", "descript", "child_count", "children", "file"]),
     ("*.sxci.xml", extract_sxci, "sxci.tsv",
@@ -959,11 +1167,11 @@ FAMILIES = [
     ("*.intf.xml", extract_intf, "intf.tsv",
      ["package", "intf_name", "descript", "file"]),
     ("*.fugr.xml", extract_fugr, "fugr.tsv",
-     ["package", "fugr_name", "descript", "file"]),
+     ["package", "fugr_name", "descript", "file", "fm_count", "rfc_fms"]),
     ("*.prog.xml", extract_prog, "prog.tsv",
      ["package", "progname", "subc", "descript", "file"]),
     ("*.ddls.asddls", extract_ddls, "ddls.tsv",
-     ["package", "view_name", "label", "file"]),
+     ["package", "view_name", "label", "file", "entity_name"]),
     ("*.tabl.xml", extract_tabl, "tabl.tsv",
      ["package", "tabname", "tabclass", "ddtext", "file"]),
     ("*.doma.xml", extract_doma, "doma.tsv",
@@ -975,9 +1183,9 @@ FAMILIES = [
     ("*.shlp.xml", extract_shlp, "shlp.tsv",
      ["package", "shlpname", "ddtext", "file"]),
     ("*.tobj.xml", extract_tobj, "tobj.tsv",
-     ["package", "object", "ttext", "file"]),
+     ["package", "object", "ttext", "file", "objecttype", "cclass", "func_group", "events"]),
     ("*.tran.xml", extract_tran, "tran.tsv",
-     ["package", "tcode", "pgmna", "dypno", "ttext", "file"]),
+     ["package", "tcode", "pgmna", "dypno", "ttext", "file", "param", "target_kind", "target"]),
     # --- print / output families -------------------------------------------
     ("*.sfpf.xml", extract_sfpf, "sfpf.tsv",
      ["package", "form_name", "interface", "text", "file"]),
@@ -994,7 +1202,7 @@ FAMILIES = [
     ("*.sobj.xml", extract_sobj, "sobj.tsv",
      ["package", "obj_type", "program", "kind", "methods", "attributes", "events",
       "interface_count", "interfaces", "text", "file"]),
-    # --- host families without ABAP files of their own --------------------------
+    # --- host families without ABAP files of their own ------------------------
     ("*.smtg.xml", extract_smtg, "smtg.tsv",
      ["package", "template_id", "name", "cds_view", "parent_id", "file"]),
     ("*.aqqu.xml", extract_aqqu, "aqqu.tsv",
@@ -1039,69 +1247,90 @@ FAMILIES = [
 # Repo walk
 
 
+class Repo:
+    """The source roots of a repository and one cached listing of their files."""
+
+    def __init__(self, repo_root: Path, starting_folder: Optional[str] = None):
+        self.root = repo_root
+        self.roots, self.layout = common.find_source_roots(repo_root, starting_folder)
+        self._files: list[tuple[str, Path]] = []
+        for label, src in self.roots:
+            flat = src.resolve() == repo_root.resolve()
+            for p in common.list_source_files(src, is_repo_root=flat):
+                self._files.append((label, p))
+
+    def match(self, suffix: str) -> list[tuple[str, Path]]:
+        """(package, path) for every file whose name ends with `suffix` (case-insensitive)."""
+        s = suffix.lower()
+        return [(pkg, p) for pkg, p in self._files if p.name.lower().endswith(s)]
+
+    def rel(self, path: Path) -> str:
+        try:
+            return str(path.relative_to(self.root)).replace("\\", "/")
+        except ValueError:
+            return str(path).replace("\\", "/")
+
+
 def find_packages(repo_root: Path) -> list[Path]:
-    """A package is any directory containing a `src/package.devc.xml` (abapGit convention)."""
-    pkgs = []
-    for devc in repo_root.glob("*/src/package.devc.xml"):
-        pkgs.append(devc.parent.parent)
-    return sorted(pkgs)
+    """Kept for callers of the old API: the folder above each source root."""
+    roots, _ = common.find_source_roots(Path(repo_root))
+    return sorted({src.parent if src.name.lower() == "src" else src for _, src in roots})
 
 
-def collect_fugr_fms(repo_root: Path, output_dir: Path) -> int:
-    """FUGR FMs live one level deeper: `<package>/src/<fugr>/<fugr>.fugr.<fm>.abap`."""
+_FUGR_MEMBER_RE = re.compile(r"^(.+?)\.fugr\.([^.]+)\.abap$", re.IGNORECASE)
+
+
+def collect_fugr_fms(repo: Repo, output_dir: Path) -> int:
+    """One row per `<grp>.fugr.<member>.abap`. Kind and RFC flag come from the
+    group's own XML (`<grp>.fugr.xml`, same folder) when it is present."""
     rows = []
-    for pkg in find_packages(repo_root):
-        for fm_abap in pkg.glob("src/**/*.fugr.*.abap"):
-            rec = extract_fugr_fm(fm_abap)
-            if rec is None:
-                continue
-            # parent dir under src/ is the FUGR folder
-            try:
-                rel = fm_abap.relative_to(repo_root)
-            except ValueError:
-                rel = fm_abap
-            fugr_name = ""
-            m = re.match(r"([^.]+)\.fugr\.([^.]+)\.abap", fm_abap.name, re.IGNORECASE)
-            if m:
-                fugr_name = m.group(1).upper()
-            rows.append({
-                "package": pkg.name,
-                "fugr_name": fugr_name,
-                "fm_name": rec["fm_name"],
-                "kind": classify_fugr_member(fugr_name, rec["fm_name"]),
-                "is_rfc": rec["is_rfc"],
-                "file": str(rel).replace("\\", "/"),
-            })
-    out = output_dir / "fugr_fm.tsv"
+    func_cache: dict[str, dict] = {}
+    for pkg, fm_abap in repo.match(".abap"):
+        m = _FUGR_MEMBER_RE.match(fm_abap.name)
+        if not m:
+            continue
+        rec = extract_fugr_fm(fm_abap)
+        if rec is None:
+            continue
+        fugr_name = common.norm_name(m.group(1))
+        xml = fm_abap.with_name(m.group(1) + ".fugr.xml")
+        key = str(xml)
+        if key not in func_cache:
+            func_cache[key] = fugr_functions(xml) if xml.exists() else {}
+        funcs = func_cache[key]
+        is_rfc = rec["is_rfc"]
+        if funcs:
+            is_rfc = "X" if funcs.get(rec["fm_name"]) else ""
+        rows.append({
+            "package": pkg,
+            "fugr_name": fugr_name,
+            "fm_name": rec["fm_name"],
+            "kind": classify_fugr_member(fugr_name, rec["fm_name"], funcs or None),
+            "is_rfc": is_rfc,
+            "file": repo.rel(fm_abap),
+        })
     cols = ["package", "fugr_name", "fm_name", "kind", "is_rfc", "file"]
-    _write_tsv(out, cols, rows)
+    _write_tsv(output_dir / "fugr_fm.tsv", cols, rows)
     return len(rows)
 
 
-def collect_includes(repo_root: Path, output_dir: Path) -> int:
-    """Include programs — .prog.xml with SUBC='I'."""
+def collect_includes(repo: Repo, output_dir: Path) -> int:
+    """Include programs -- .prog.xml with SUBC='I'."""
     rows = []
-    for pkg in find_packages(repo_root):
-        for prog_xml in pkg.glob("src/**/*.prog.xml"):
-            root = _parse(prog_xml)
-            if root is None:
-                continue
-            subc = _findtext_any(root, "SUBC") or ""
-            if subc != "I":
-                continue
-            try:
-                rel = prog_xml.relative_to(repo_root)
-            except ValueError:
-                rel = prog_xml
-            rows.append({
-                "package": pkg.name,
-                "include_name": _findtext_any(root, "NAME", "PROGNAME") or prog_xml.stem.split(".")[0].upper(),
-                "descript": _findtext_any(root, "DESCRIPT", "TEXT") or "",
-                "file": str(rel).replace("\\", "/"),
-            })
-    out = output_dir / "incl.tsv"
+    for pkg, prog_xml in repo.match(".prog.xml"):
+        root = _parse(prog_xml)
+        if root is None:
+            continue
+        if (_findtext_any(root, "SUBC") or "") != "I":
+            continue
+        rows.append({
+            "package": pkg,
+            "include_name": _findtext_any(root, "NAME", "PROGNAME") or _file_name(prog_xml),
+            "descript": _program_title(root),
+            "file": repo.rel(prog_xml),
+        })
     cols = ["package", "include_name", "descript", "file"]
-    _write_tsv(out, cols, rows)
+    _write_tsv(output_dir / "incl.tsv", cols, rows)
     return len(rows)
 
 
@@ -1111,24 +1340,18 @@ def _write_tsv(out_path: Path, columns: list[str], rows: list[dict]) -> None:
         w = csv.DictWriter(f, fieldnames=columns, delimiter="\t", lineterminator="\n")
         w.writeheader()
         for r in sorted(rows, key=lambda x: tuple(str(x.get(c, "")) for c in columns)):
-            w.writerow({c: r.get(c, "") for c in columns})
+            w.writerow({c: re.sub(r"[\t\r\n]+", " ", str(r.get(c, ""))) for c in columns})
 
 
-def collect_family(repo_root: Path, output_dir: Path, glob: str, extractor, out_name: str, columns: list[str]) -> int:
+def collect_family(repo: Repo, output_dir: Path, glob: str, extractor, out_name: str, columns: list[str]) -> int:
     rows = []
-    for pkg in find_packages(repo_root):
-        for path in pkg.glob(f"src/**/{glob}"):
-            # Skip the FUGR FM .abap files when matching *.prog.xml etc. — they have multi-dot stems.
-            rec = extractor(path)
-            if rec is None:
-                continue
-            try:
-                rel = path.relative_to(repo_root)
-            except ValueError:
-                rel = path
-            rec["package"] = pkg.name
-            rec["file"] = str(rel).replace("\\", "/")
-            rows.append(rec)
+    for pkg, path in repo.match(glob.lstrip("*")):
+        rec = extractor(path)
+        if rec is None:
+            continue
+        rec["package"] = pkg
+        rec["file"] = repo.rel(path)
+        rows.append(rec)
     _write_tsv(output_dir / out_name, columns, rows)
     return len(rows)
 
@@ -1138,36 +1361,51 @@ def collect_family(repo_root: Path, output_dir: Path, glob: str, extractor, out_
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="abapGit inventory extractor for ABAP-Documentation skill.")
-    ap.add_argument("--repo-root", default=".", help="Repo root containing <package>/src/ folders.")
+    common.safe_stdout()
+    ap = argparse.ArgumentParser(description="abapGit inventory extractor for the abap-documentation skill.")
+    ap.add_argument("--repo-root", default=".", help="Repo root (any of the three abapGit layouts).")
     ap.add_argument("--output", default="docs/_index/raw", help="Output directory for TSVs (relative to repo-root).")
+    ap.add_argument("--starting-folder", default=None,
+                    help="Source folder inside the repo, e.g. /src/. Default: read from "
+                         ".abapgit.xml or docs/_abapdoc.json, else detected.")
+    ap.add_argument("--strict", action="store_true",
+                    help="Exit 1 when any file could not be parsed.")
     args = ap.parse_args()
 
     repo_root = Path(args.repo_root).resolve()
+    if not repo_root.is_dir():
+        print(f"ERROR: repo root not found: {repo_root}", file=sys.stderr)
+        return 2
+    cfg = common.load_config(repo_root)
+    repo = Repo(repo_root, args.starting_folder or cfg.get("starting_folder"))
+    if not repo.roots:
+        print(f"ERROR: no abapGit objects found under {repo_root}.\n"
+              "  Looked for: .abapgit.xml / src/ at the root, <package>/src/ folders, "
+              "or object files (name.type.xml) directly in the root.\n"
+              "  If the sources are in another folder, pass --starting-folder.", file=sys.stderr)
+        return 2
     output_dir = (repo_root / args.output).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    pkgs = find_packages(repo_root)
-    if not pkgs:
-        print(f"ERROR: no abapGit packages found under {repo_root} (expected <pkg>/src/package.devc.xml).", file=sys.stderr)
-        return 2
-    print(f"Found {len(pkgs)} packages: {', '.join(p.name for p in pkgs)}")
+    print(f"Layout: {repo.layout}")
+    print(f"Found {len(repo.roots)} packages: {', '.join(label for label, _ in repo.roots)}")
 
     summary_rows = []
 
     for glob, extractor, out_name, cols in FAMILIES:
-        n = collect_family(repo_root, output_dir, glob, extractor, out_name, cols)
+        n = collect_family(repo, output_dir, glob, extractor, out_name, cols)
         print(f"  {out_name}: {n} rows")
         summary_rows.append({"family": out_name.replace(".tsv", ""), "count": n})
 
-    n_fm = collect_fugr_fms(repo_root, output_dir)
+    n_fm = collect_fugr_fms(repo, output_dir)
     print(f"  fugr_fm.tsv: {n_fm} rows")
     summary_rows.append({"family": "fugr_fm", "count": n_fm})
 
-    n_inc = collect_includes(repo_root, output_dir)
+    n_inc = collect_includes(repo, output_dir)
     print(f"  incl.tsv: {n_inc} rows")
     summary_rows.append({"family": "incl", "count": n_inc})
 
+    errors = sorted(set(PARSE_ERRORS))
+    summary_rows.append({"family": "parse_errors", "count": len(errors)})
     _write_tsv(output_dir / "summary.tsv", ["family", "count"], summary_rows)
     print(f"\nDone. Output: {output_dir}")
 
@@ -1177,6 +1415,16 @@ def main() -> int:
     _report_hidden(output_dir / "sush.tsv", "sush_hash", "guarded_name", "SUSH")
     _report_hidden(output_dir / "iwom.tsv", "model_identifier", "external_name", "IWOM")
     _report_hidden(output_dir / "iwvb.tsv", "anno_tech_name", "serv_tech_name", "IWVB")
+
+    if errors:
+        print(f"\nWARNING: {len(errors)} file(s) could not be parsed and are MISSING from the "
+              "inventory:", file=sys.stderr)
+        for e in errors[:20]:
+            print(f"    {e}", file=sys.stderr)
+        if len(errors) > 20:
+            print(f"    ... and {len(errors) - 20} more", file=sys.stderr)
+        if args.strict:
+            return 1
     return 0
 
 
